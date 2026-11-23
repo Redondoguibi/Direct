@@ -74,6 +74,11 @@ final class NativeDx12 {
     /** Diagnostic only: shared RGBA8 texture cleared by DX12, never selected by the renderer. */
     static native long createDirectMemoryProbe();
     static native long acquireColorInteropTarget();
+    /** Hybrid world output (the last world pass draws here, OpenGL presents it); 0 when unavailable. */
+    static native long acquireWorldOutputTarget();
+    static native void setWorldOutputShared(boolean shared);
+    /** Whether the last world frame drew into the world output instead of copying into the color target. */
+    static native boolean worldOutputUsed();
     static native void configureColorAlias(boolean enabled);
     /** Wrapped R32F depth bridge acquired for WGL registration; 0 when the bridge is unavailable. */
     static native long acquireDepthBridgeTarget();

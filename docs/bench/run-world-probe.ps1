@@ -17,6 +17,7 @@ param(
     [switch] $VerifyMeshes,
     [switch] $DirectTerrain,
     [switch] $Pack,
+    [string[]] $ExtraJvm = @(),
     [string] $PackName = "",
     [switch] $Dx12Translucency,
     [switch] $Hidden
@@ -59,6 +60,7 @@ if ($DebugLayer) { $jvmArgs = @('-Ddirect.phase1.debug=true') + $jvmArgs }
 if ($Trace) { $jvmArgs = @('-Ddirect.phase1.trace=true') + $jvmArgs }
 if ($Present) { $jvmArgs = @('-Ddirect.phase1.present=true') + $jvmArgs }
 if ($SkipGl) { $jvmArgs = @('-Ddirect.phase1.skipGl=true') + $jvmArgs }
+if ($ExtraJvm.Count -gt 0) { $jvmArgs = $ExtraJvm + $jvmArgs }
 if ($VerifyMeshes) { $jvmArgs = @('-Ddirect.phase2.verifyMeshes=true') + $jvmArgs }
 $client = Start-Process java -WorkingDirectory $case -WindowStyle Hidden -ArgumentList $jvmArgs -PassThru `
     -RedirectStandardOutput "$case/client.out" -RedirectStandardError "$case/client.err"

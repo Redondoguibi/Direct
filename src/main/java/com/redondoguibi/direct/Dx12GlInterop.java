@@ -149,6 +149,24 @@ public final class Dx12GlInterop {
     private static int height;
     private static long interopDevice;
     private static long interopObject;
+    /** World output registered with WGL (read only): OpenGL presents it after the world passes. 0 when unused. */
+    private static int outputTexture;
+    private static long outputObject;
+    /**
+     * Hybrid ordering between OpenGL and the pack stages: glFinish after a capture, waitInteropFrame before presenting.
+     * The WGL locks alone do not order them on Intel UHD 630 (31.0.101.2140): without both waits, Lus came out black
+     * (2026-11-22, docs/pos-processamento-hibrido.md). Each wait alone avoided it in the probe, but a one-frame-late
+     * image would not show there, so both stay. -Ddirect.hybrid.glFinish=false / -Ddirect.hybrid.cpuWait=false are
+     * for measurements only.
+     */
+    private static final boolean HYBRID_GL_FINISH = !"false".equals(System.getProperty("direct.hybrid.glFinish"));
+    private static final boolean HYBRID_CPU_WAIT = !"false".equals(System.getProperty("direct.hybrid.cpuWait"));
+
+    /** After a capture: hand the GL work to the GPU; the WGL unlock orders it before D3D12 reads the images. */
+    private static void captureHandOff() {
+        if (HYBRID_GL_FINISH) finishGlWork();
+        else GL11.glFlush();
+    }
     private static long frameIndex;
     private static long startedAtNanos;
     private static long retryAfterNanos;
@@ -250,7 +268,9 @@ public final class Dx12GlInterop {
         if(Minecraft.useShaderTransparency()||target.width!=width||target.height!=height||GL11.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING)!=target.frameBufferId)return false;
         try(MemoryStack stack=MemoryStack.stackPush()){
             // DX12 alone: an earlier stage of this frame may still run on the GPU; the renderer's queue orders them.
-            if(!backendOnly()&&!lastSubmittedFrameReady("world post"))return false;
+            // Hybrid: a still-running translucent stage is ordered by the queue and the WGL locks (unless the CPU waits
+            // were restored); the slot check below is what this stage needs.
+            if(!backendOnly()&&HYBRID_CPU_WAIT&&!lastSubmittedFrameReady("world post"))return false;
             if(!NativeDx12.isWorldFrameReady())return false;
             if(!java.util.Arrays.equals(worldSources,sources)){
                 if(backendOnly()&&frameIndex>0&&!NativeDx12.waitInteropFrame(frameIndex))throw new IllegalStateException("World reconfiguration wait failed");
@@ -264,19 +284,22 @@ public final class Dx12GlInterop {
             lockSceneForCapture(objects);
             try{SCENE_CAPTURE.capture(target.frameBufferId,target.getDepthTextureId(),texture,depthTexture,width,height);}
             finally{if(!WGLNVDXInterop.wglDXUnlockObjectsNV(interopDevice,objects))throw new IllegalStateException("Cannot unlock world input");}
-            finishGlWork();
+            captureHandOff();
             long captured = profile ? System.nanoTime() : 0;
             if(frameIndex>=Long.MAX_VALUE-1)throw new IllegalStateException("World timeline exhausted");
             int result=NativeDx12.renderWorldInterop(uniforms,frameIndex);
             if(result==NativeDx12.FRAME_SKIPPED_BUSY)return false;
             if(result!=0)throw new IllegalStateException("World render failed: "+result);
             long value=++frameIndex;
-            if(!NativeDx12.waitInteropFrame(value))throw new IllegalStateException("World output incomplete");
+            // The WGL lock below waits for the D3D12 frame that wrote the image (D3D11On12 acquires it after the frame).
+            if(HYBRID_CPU_WAIT&&!NativeDx12.waitInteropFrame(value))throw new IllegalStateException("World output incomplete");
             long rendered = profile ? System.nanoTime() : 0;
-            sceneAccess(WGLNVDXInterop.WGL_ACCESS_READ_ONLY_NV);
-            var colorOnly = stack.pointers(interopObject);
+            // The passes drew into the shared world output (read-only for OpenGL) or copied into the color target.
+            boolean shared = outputObject != 0 && NativeDx12.worldOutputUsed();
+            if (!shared) sceneAccess(WGLNVDXInterop.WGL_ACCESS_READ_ONLY_NV);
+            var colorOnly = stack.pointers(shared ? outputObject : interopObject);
             if(!WGLNVDXInterop.wglDXLockObjectsNV(interopDevice,colorOnly))throw new IllegalStateException("Cannot lock world output");
-            try{SCENE_CAPTURE.presentColor(target.frameBufferId,texture,width,height);}
+            try{SCENE_CAPTURE.presentColor(target.frameBufferId,shared ? outputTexture : texture,width,height);}
             finally{if(!WGLNVDXInterop.wglDXUnlockObjectsNV(interopDevice,colorOnly))throw new IllegalStateException("Cannot unlock world output");}
             queueCpuGlSync(value);
             if (profile) {
@@ -355,9 +378,9 @@ public final class Dx12GlInterop {
             lockSceneForCapture(objects);
             try{SCENE_CAPTURE.capture(target.frameBufferId,target.getDepthTextureId(),texture,depthTexture,width,height);}
             finally{if(!WGLNVDXInterop.wglDXUnlockObjectsNV(interopDevice,objects))throw new IllegalStateException("Cannot unlock scene capture");}
-            // Imported scene writes must complete before D3D12 can sample them. The shared
-            // consumption fence alone only covers the preceding base-layer draw.
-            finishGlWork();
+            // The WGL unlock orders the captured writes before D3D12 reads them (D3D11On12 releases the images to the
+            // shared queue first); -Ddirect.hybrid.glFinish=true restores the CPU wait.
+            captureHandOff();
             if(RendererMetrics.recording)RendererMetrics.translucentCaptureNanos+=System.nanoTime()-captureStart;
             long submitStart=System.nanoTime();
             int result=NativeDx12.renderTranslucentInterop(MATRIX,cameraX,cameraY,cameraZ,frameIndex);
@@ -366,7 +389,8 @@ public final class Dx12GlInterop {
             if(result!=NativeDx12.FRAME_RENDERED_CPU_SYNC)throw new IllegalStateException("Translucent submission failed");
             long value=++frameIndex;
             long waitStart=System.nanoTime();
-            if(!NativeDx12.waitInteropFrame(value))throw new IllegalStateException("Translucent frame incomplete");
+            // The WGL lock below waits for the D3D12 frame (D3D11On12 acquires the images after it).
+            if(HYBRID_CPU_WAIT&&!NativeDx12.waitInteropFrame(value))throw new IllegalStateException("Translucent frame incomplete");
             if(RendererMetrics.recording)RendererMetrics.translucentWaitNanos+=System.nanoTime()-waitStart;
             if(RendererMetrics.recording){var metrics=NativeDx12.frameMetrics();if(metrics!=null&&metrics[0]>=0){RendererMetrics.translucentGpuNanos+=(long)(metrics[0]*1e6);RendererMetrics.translucentDraws+=(long)metrics[2];}}
             long presentStart=System.nanoTime();
@@ -431,8 +455,9 @@ public final class Dx12GlInterop {
         if ((!backendOnly() && !lastSubmittedFrameReady("world post")) || !NativeDx12.isWorldFrameReady()) return false;
         finishSceneForBackend();
         if (!com.redondoguibi.direct.backend.Dx12Shadow.exportScene(framebuffer)) return false;
-        int result = backendOnly() ? NativeDx12.renderWorldForBackend(uniforms, frameIndex)
-                : NativeDx12.renderWorldInterop(uniforms, frameIndex);
+        // The backend imports the last pass's own target (also in shadow mode, where renderWorldInterop would draw into
+        // the world output OpenGL presents).
+        int result = NativeDx12.renderWorldForBackend(uniforms, frameIndex);
         if (result == NativeDx12.FRAME_SKIPPED_BUSY) return false;
         if (result != 0) throw new IllegalStateException("World render failed: " + result);
         long value = ++frameIndex;
@@ -1239,6 +1264,7 @@ public final class Dx12GlInterop {
                 if (rejection != null) Direct.LOGGER.warn("Direct depth bridge rejected; using copied depth: {}", rejection);
             }
             if (!directBridge) depthInteropObject = registerResource(sharedDepth, depthTexture);
+            registerWorldOutput();
             Direct.LOGGER.info("DX12 terrain color interop: {}; depth uses {}.",
                     color.direct ? "shared native target (no color export copy)" : "copied target",
                     directBridge ? "the native R32F bridge (no D3D11 depth copies)" : "the copied bridge");
@@ -1348,6 +1374,30 @@ public final class Dx12GlInterop {
         }
     }
 
+    /** Optional: without it, the world passes copy their result into the color target as before. */
+    private static void registerWorldOutput() {
+        if (!directBridge) return;
+        long wrapped = NativeDx12.acquireWorldOutputTarget();
+        if (wrapped == 0) return;
+        int name = GL11.glGenTextures();
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, name);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_NEAREST);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_NEAREST);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_S, GL12.GL_CLAMP_TO_EDGE);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_T, GL12.GL_CLAMP_TO_EDGE);
+        long object = WGLNVDXInterop.wglDXRegisterObjectNV(interopDevice, wrapped, name, GL11.GL_TEXTURE_2D,
+                WGLNVDXInterop.WGL_ACCESS_READ_ONLY_NV);
+        if (object == 0) {
+            GL11.glDeleteTextures(name);
+            Direct.LOGGER.warn("Direct world output sharing rejected; world passes keep copying into the color target.");
+            return;
+        }
+        outputTexture = name;
+        outputObject = object;
+        NativeDx12.setWorldOutputShared(true);
+        Direct.LOGGER.info("DX12 world passes draw into a shared output (no full-screen copy).");
+    }
+
     private static long registerResource(long resource, int name) {
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, name);
         GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_NEAREST);
@@ -1361,6 +1411,13 @@ public final class Dx12GlInterop {
     }
 
     private static void unregisterTexture() {
+        if (outputObject != 0) {
+            if (initialized) NativeDx12.setWorldOutputShared(false);
+            if (interopDevice != 0) WGLNVDXInterop.wglDXUnregisterObjectNV(interopDevice, outputObject);
+        }
+        if (outputTexture != 0) GL11.glDeleteTextures(outputTexture);
+        outputObject = 0;
+        outputTexture = 0;
         if (interopDevice != 0) {
             if (interopObject != 0) WGLNVDXInterop.wglDXUnregisterObjectNV(interopDevice, interopObject);
             if (depthInteropObject != 0) WGLNVDXInterop.wglDXUnregisterObjectNV(interopDevice, depthInteropObject);

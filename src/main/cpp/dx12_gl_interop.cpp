@@ -653,6 +653,14 @@ struct InteropRenderer {
     ID3D12Resource* depthBridge;
     ID3D11Resource* wrappedDepthBridge;
     bool depthBridgeAcquired;
+    // World output (hybrid): the last world pass draws here and OpenGL presents this image, so the graph needs no
+    // full-screen copy into colorTarget, which the passes read as the scene. Wrapped like colorTarget; optional.
+    ID3D12Resource* worldOutput;
+    ID3D11Resource* wrappedWorldOutput;
+    ID3D12DescriptorHeap* worldOutputRtv;
+    bool worldOutputAcquired;
+    bool worldOutputShared; // registered with WGL by Java
+    bool worldOutputUsed;   // the last world frame drew into worldOutput
     bool directBridge;
 
     ID3D12GraphicsCommandList* bridgeBeginList;
@@ -1294,6 +1302,14 @@ void releaseSizeResources(InteropRenderer* renderer) {
     }
     release(renderer->wrappedDepthBridge);
     release(renderer->depthBridge);
+    if (renderer->worldOutputAcquired) {
+        renderer->d3d11On12->ReleaseWrappedResources(&renderer->wrappedWorldOutput, 1);
+        renderer->worldOutputAcquired = false;
+    }
+    release(renderer->wrappedWorldOutput);
+    release(renderer->worldOutput);
+    release(renderer->worldOutputRtv);
+    renderer->worldOutputShared = renderer->worldOutputUsed = false;
     renderer->directBridge = false;
     releaseGraphBuffers(renderer);
     release(renderer->wrappedColor);
@@ -1352,6 +1368,23 @@ bool wrapInteropTargets(InteropRenderer* renderer, const D3D12_HEAP_PROPERTIES& 
             IID_PPV_ARGS(&renderer->wrappedDepth)))) {
         throwJava(env, "Could not wrap the terrain depth image.");
         return false;
+    }
+    // Optional: a failed world output keeps the copy into colorTarget.
+    D3D12_DESCRIPTOR_HEAP_DESC outputRtv = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+    if (SUCCEEDED(renderer->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &texture,
+                D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&renderer->worldOutput)))
+            && SUCCEEDED(renderer->device->CreateDescriptorHeap(&outputRtv, IID_PPV_ARGS(&renderer->worldOutputRtv)))) {
+        renderer->device->CreateRenderTargetView(renderer->worldOutput, nullptr,
+                renderer->worldOutputRtv->GetCPUDescriptorHandleForHeapStart());
+        D3D11_RESOURCE_FLAGS outputFlags = {};
+        outputFlags.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(renderer->d3d11On12->CreateWrappedResource(renderer->worldOutput, &outputFlags,
+                D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, IID_PPV_ARGS(&renderer->wrappedWorldOutput)))) {
+            release(renderer->worldOutputRtv);
+            release(renderer->worldOutput);
+        }
+    } else {
+        release(renderer->worldOutput);
     }
     // Optional: a failed bridge only keeps the copied depth path.
     D3D12_RESOURCE_DESC bridge = texture;
@@ -2945,25 +2978,28 @@ bool importScene(InteropRenderer* renderer) {
 // samples the R32F bridge directly. The bridge, like the aliased color, is acquired by D3D11On12
 // whenever OpenGL may lock it and released before D3D12 touches it; it rests in COMMON.
 void releaseBridgeInterop(InteropRenderer* r) {
-    ID3D11Resource* wrapped[2];
+    ID3D11Resource* wrapped[3];
     UINT count = 0;
     if (r->colorAcquired) wrapped[count++] = r->wrappedColor;
     if (r->depthBridgeAcquired) wrapped[count++] = r->wrappedDepthBridge;
+    if (r->worldOutputAcquired) wrapped[count++] = r->wrappedWorldOutput;
     if (count == 0) return;
     r->d3d11On12->ReleaseWrappedResources(wrapped, count);
     r->d3d11Context->Flush();
-    r->colorAcquired = r->depthBridgeAcquired = false;
+    r->colorAcquired = r->depthBridgeAcquired = r->worldOutputAcquired = false;
 }
 
 bool acquireBridgeInterop(InteropRenderer* r) {
-    ID3D11Resource* wrapped[2];
+    ID3D11Resource* wrapped[3];
     UINT count = 0;
     if (!r->colorAcquired) wrapped[count++] = r->wrappedColor;
     if (!r->depthBridgeAcquired) wrapped[count++] = r->wrappedDepthBridge;
+    if (!r->worldOutputAcquired && r->wrappedWorldOutput) wrapped[count++] = r->wrappedWorldOutput;
     if (count > 0) {
         r->d3d11On12->AcquireWrappedResources(wrapped, count);
         r->d3d11Context->Flush();
         r->colorAcquired = r->depthBridgeAcquired = true;
+        r->worldOutputAcquired = r->wrappedWorldOutput != nullptr;
     }
     return SUCCEEDED(r->d3d11Device->GetDeviceRemovedReason());
 }
@@ -3629,6 +3665,10 @@ bool recordWorldGraph(InteropRenderer* r, FrameSlot& slot, UINT64 frameIndex, co
     ID3D12Resource* chain = r->colorTarget;
     DXGI_FORMAT chainFormat = kColorFormat;
     UINT chainIndex = 0;
+    // Hybrid: the last pass draws straight into the image OpenGL presents (no copy into colorTarget afterwards).
+    const bool intoWorldOutput = !forwardColor && r->worldOutputShared && r->worldOutput && r->directBridge && !g_backendOnly
+            && !r->worldPasses.empty() && !r->worldPasses.back().compute;
+    bool wroteWorldOutput = false;
     const auto cpuBase = g.srvHeap->GetCPUDescriptorHandleForHeapStart();
     const auto gpuBase = g.srvHeap->GetGPUDescriptorHandleForHeapStart();
     const auto extensionRtvBase = r->extensionRtvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -3642,7 +3682,12 @@ bool recordWorldGraph(InteropRenderer* r, FrameSlot& slot, UINT64 frameIndex, co
         bool written[kPackBuffers] = {};
         for (UINT j = 0; j < pass.outputCount; ++j) {
             const int output = pass.outputs[j];
-            if (output < 0) {
+            if (output < 0 && intoWorldOutput && p + 1 == r->worldPasses.size() && !pass.hdr) {
+                outputTarget = UINT_MAX; // worldOutput: RENDER_TARGET at rest, no chain state
+                chainOutput = outputs[j] = r->worldOutput;
+                rtvs[j] = r->worldOutputRtv->GetCPUDescriptorHandleForHeapStart();
+                wroteWorldOutput = true;
+            } else if (output < 0) {
                 const UINT target = (chainIndex & 1u) + (pass.hdr ? kLdrPassTargets : 0u);
                 outputTarget = target;
                 chainOutput = outputs[j] = r->extensionTargets[target];
@@ -3696,6 +3741,7 @@ bool recordWorldGraph(InteropRenderer* r, FrameSlot& slot, UINT64 frameIndex, co
         }
         const D3D12_RESOURCE_STATES writeState = pass.compute ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_RENDER_TARGET;
         for (UINT j = 0; j < pass.outputCount; ++j) {
+            if (outputs[j] == r->worldOutput && pass.outputs[j] < 0) continue; // already a render target
             const auto before = pass.outputs[j] < 0 ? chainStates[outputTarget] : kGraphRead;
             barriers.push_back(transition(outputs[j], before, writeState));
         }
@@ -3739,6 +3785,7 @@ bool recordWorldGraph(InteropRenderer* r, FrameSlot& slot, UINT64 frameIndex, co
             list->DrawInstanced(3, 1, 0, 0);
         }
         for (UINT j = 0; j < pass.outputCount; ++j) {
+            if (outputs[j] == r->worldOutput && pass.outputs[j] < 0) continue; // stays a render target for OpenGL
             auto after = kGraphRead;
             if (pass.outputs[j] < 0) {
                 if (p + 1 == r->worldPasses.size()) {
@@ -3755,8 +3802,11 @@ bool recordWorldGraph(InteropRenderer* r, FrameSlot& slot, UINT64 frameIndex, co
             ++chainIndex;
         }
     }
+    r->worldOutputUsed = wroteWorldOutput;
     if (forwardColor) {
         *forwardColor = chain;
+        barriers.push_back(transition(r->colorTarget, kGraphRead, D3D12_RESOURCE_STATE_RENDER_TARGET));
+    } else if (wroteWorldOutput) {
         barriers.push_back(transition(r->colorTarget, kGraphRead, D3D12_RESOURCE_STATE_RENDER_TARGET));
     } else {
         barriers.push_back(transition(r->colorTarget, kGraphRead, D3D12_RESOURCE_STATE_COPY_DEST));
@@ -4186,7 +4236,7 @@ Java_com_redondoguibi_direct_NativeDx12_resizeInterop(JNIEnv* env, jclass, jint 
         throwJava(env, "DX12/OpenGL interop resize received an invalid state or size.");
         return nullptr;
     }
-    bool acquired=renderer->colorAcquired||renderer->depthBridgeAcquired;
+    bool acquired=renderer->colorAcquired||renderer->depthBridgeAcquired||renderer->worldOutputAcquired;
     releaseBridgeInterop(renderer);
     renderer->d3d11Context->Flush();
     if (acquired || g_backendOnly) {
@@ -5171,3 +5221,22 @@ bool directTerrainHandOff(ID3D12Fence* fence, UINT64 value) {
 }
 
 void directTerrainBackendOnly(bool enabled) { g_backendOnly = enabled; }
+
+// World output for OpenGL (hybrid): acquired by D3D11On12 for WGL registration; 0 when unavailable.
+extern "C" JNIEXPORT jlong JNICALL Java_com_redondoguibi_direct_NativeDx12_acquireWorldOutputTarget(JNIEnv* env, jclass) {
+    auto* r = g_interopRenderer;
+    if (!r) { throwJava(env, "Interop not initialized"); return 0; }
+    if (!r->wrappedWorldOutput || !r->directBridge) return 0;
+    if (!r->worldOutputAcquired) {
+        r->d3d11On12->AcquireWrappedResources(&r->wrappedWorldOutput, 1);
+        r->d3d11Context->Flush();
+        r->worldOutputAcquired = true;
+    }
+    return reinterpret_cast<jlong>(r->wrappedWorldOutput);
+}
+extern "C" JNIEXPORT void JNICALL Java_com_redondoguibi_direct_NativeDx12_setWorldOutputShared(JNIEnv*, jclass, jboolean shared) {
+    if (g_interopRenderer) g_interopRenderer->worldOutputShared = shared == JNI_TRUE && g_interopRenderer->worldOutput != nullptr;
+}
+extern "C" JNIEXPORT jboolean JNICALL Java_com_redondoguibi_direct_NativeDx12_worldOutputUsed(JNIEnv*, jclass) {
+    return g_interopRenderer && g_interopRenderer->worldOutputUsed ? JNI_TRUE : JNI_FALSE;
+}
