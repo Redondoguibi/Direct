@@ -11,8 +11,16 @@ final class Dx12BackendNative {
     static native void destroy();
     /** The terrain renderer serves OpenGL again (after a DX12-only presentation failure). */
     static native void leaveBackendOnly();
-    /** Before a world frame: the scene color of framebuffer may receive the last world pass without an import copy. */
-    static native boolean offerWorldScene(int framebuffer);
+    /**
+     * {@link #exportScene} for the world passes that run next.
+     *
+     * @param intoScene    the scene color may receive the last world pass without an import copy
+     * @param depthInPlace the passes read the scene depth itself instead of an exported copy, if every one of them can
+     *                     (otherwise the depth is exported as usual)
+     */
+    static native boolean exportWorldScene(int framebuffer, boolean handOff, boolean intoScene, boolean depthInPlace);
+    /** World frames whose passes read the scene depth in place since the backend started. */
+    static native long sceneDepthReads();
     /** DX12 alone, right before a terrain frame: submits the sky and lets the terrain draw straight into the scene. */
     static native boolean offerTerrainScene(int framebuffer);
     /** Submits preceding scene draws and allows compatible translucent terrain to draw into the framebuffer. */

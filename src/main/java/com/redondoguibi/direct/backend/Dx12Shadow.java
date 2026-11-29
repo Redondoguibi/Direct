@@ -524,15 +524,28 @@ public final class Dx12Shadow {
     private static final boolean WORLD_INTO_SCENE = !"false".equals(System.getProperty("direct.dx12.worldIntoScene"));
 
     /**
-     * Before a DX12-only world frame: the last pass may draw straight into the scene of {@code fbo} (row-flipped
-     * variant in the terrain renderer), so {@link #importScene} has nothing to copy.
+     * Off with -Ddirect.dx12.sceneDepthInPlace=false: the world passes read an exported copy of the scene depth, as
+     * before.
      */
-    public static void offerWorldScene(int fbo) {
-        if (!WORLD_INTO_SCENE || !live() || !(SKIP_GL && presenting())) return;
+    private static final boolean SCENE_DEPTH_IN_PLACE = !"false".equals(System.getProperty("direct.dx12.sceneDepthInPlace"));
+
+    /**
+     * {@link #exportScene} before a world frame. In DX12 alone, the last pass may also draw straight into the scene of
+     * {@code fbo} (row-flipped variant in the terrain renderer), so {@link #importScene} has nothing to copy, and the
+     * passes may read the scene depth where it is (row-mirroring variants), so only the color is exported.
+     */
+    public static boolean exportWorldScene(int fbo) {
+        if (!live() || glPresents) return false;
         try {
-            Dx12BackendNative.offerWorldScene(fbo);
+            if (TRACE) trace.append(String.format("export world fbo=%d%n", fbo));
+            boolean alone = SKIP_GL && presenting();
+            boolean done = Dx12BackendNative.exportWorldScene(fbo, true, alone && WORLD_INTO_SCENE,
+                    alone && SCENE_DEPTH_IN_PLACE);
+            if (done) framePack++;
+            return done;
         } catch (RuntimeException ex) {
-            fail("offerWorldScene", ex);
+            fail("exportWorldScene", ex);
+            return false;
         }
     }
 

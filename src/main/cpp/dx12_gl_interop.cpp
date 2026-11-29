@@ -565,6 +565,7 @@ struct ExtensionPass {
     int outputs[4] = {-1, -1, -1, -1}; // -1 the chain color, 0..7 a pack buffer
     UINT outputCount = 1;
     bool writesColor = true;
+    bool readsDepth = false; // a stage binds t1 (reflection)
 };
 
 // World graph: up to eight pack buffers with their own format and scale, optional previous-frame
@@ -700,6 +701,14 @@ struct InteropRenderer {
     bool lastWorldWroteScene;
     UINT64 sceneWrittenFence;
     std::string flippedStatus;
+    // DX12 alone: the world passes may read the backend's scene depth in place, through variants whose depth Load
+    // mirrors the row (buildSceneDepthPasses). offeredDepth is valid for the next world frame only.
+    ID3D12Resource* offeredDepth;
+    std::vector<ID3D12PipelineState*> sceneDepthPasses; // one per world pass; null: no depth read, keeps its pipeline
+    bool sceneDepthFlipsLast; // the last variant is also row-flipped: it draws into offeredScene
+    bool sceneDepthTried, sceneDepthReady, sceneDepthIntoScene;
+    UINT sceneDepthWidth, sceneDepthHeight;
+    std::string sceneDepthStatus;
 
     ID3D12GraphicsCommandList* bridgeBeginList;
     ID3D12GraphicsCommandList* bridgeEndList;
@@ -843,6 +852,7 @@ bool recordTerrainList(InteropRenderer* renderer, ID3D12CommandAllocator* alloca
 void releaseGraphBuffers(InteropRenderer* r);
 void releaseGraph(InteropRenderer* r);
 void resetFlippedWorldPass(InteropRenderer* r);
+void releaseSceneDepthPasses(InteropRenderer* r);
 bool allocateGraphBuffers(InteropRenderer* r, std::string& error);
 
 InteropRenderer* g_interopRenderer;
@@ -1620,6 +1630,7 @@ void destroyInteropRenderer(InteropRenderer* renderer) {
     for(auto& pass:renderer->worldPasses)release(pass.pipeline);
     renderer->worldPasses.clear();
     resetFlippedWorldPass(renderer);
+    releaseSceneDepthPasses(renderer);
     release(renderer->sceneRtvHeap);
     releaseGraph(renderer);
     release(renderer->extensionRootSignature);
@@ -3577,6 +3588,28 @@ void throwIllegalArgument(JNIEnv* env, const std::string& message) {
     if (type) { env->ThrowNew(type, message.c_str()); env->DeleteLocalRef(type); }
 }
 
+// What a compiled world-pass stage binds at t1 (space 0), the scene depth. Failed reflection counts as Other.
+constexpr char kSceneDepthRaw[] = "DirectSceneDepthRaw";
+enum class DepthBinding { None, Wrapped, Other };
+DepthBinding depthBinding(ID3DBlob* code) {
+    ID3D12ShaderReflection* reflection = nullptr;
+    if (FAILED(D3DReflect(code->GetBufferPointer(), code->GetBufferSize(), IID_PPV_ARGS(&reflection)))) return DepthBinding::Other;
+    D3D12_SHADER_DESC description = {};
+    DepthBinding result = FAILED(reflection->GetDesc(&description)) ? DepthBinding::Other : DepthBinding::None;
+    for (UINT i = 0; i < description.BoundResources && result != DepthBinding::Other; ++i) {
+        D3D12_SHADER_INPUT_BIND_DESC binding = {};
+        if (FAILED(reflection->GetResourceBindingDesc(i, &binding))) { result = DepthBinding::Other; break; }
+        const bool srv = binding.Type == D3D_SIT_TEXTURE || binding.Type == D3D_SIT_TBUFFER
+                || binding.Type == D3D_SIT_STRUCTURED || binding.Type == D3D_SIT_BYTEADDRESS;
+        // BindCount 0: an unbounded array.
+        if (!srv || binding.Space != 0 || binding.BindPoint > 1
+                || (binding.BindCount != 0 && binding.BindPoint + binding.BindCount <= 1)) continue;
+        result = std::strcmp(binding.Name, kSceneDepthRaw) == 0 ? DepthBinding::Wrapped : DepthBinding::Other;
+    }
+    release(reflection);
+    return result;
+}
+
 bool configureWorldGraph(InteropRenderer* r, const std::vector<std::string>& sources, JNIEnv* env) {
     if (sources.empty() || sources.size() > kMaxWorldPasses) {
         throwIllegalArgument(env, "Direct supports 1-16 world passes.");
@@ -3661,6 +3694,7 @@ bool configureWorldGraph(InteropRenderer* r, const std::vector<std::string>& sou
         if (pass.compute) {
             ID3DBlob* code = nullptr;
             if (!compileStage("main", "cs_5_1", &code)) { discard(); return false; }
+            pass.readsDepth = depthBinding(code) != DepthBinding::None;
             ID3D12ShaderReflection* reflection = nullptr;
             UINT x = 0, y = 0, z = 0;
             if (SUCCEEDED(D3DReflect(code->GetBufferPointer(), code->GetBufferSize(), IID_PPV_ARGS(&reflection)))) {
@@ -3695,6 +3729,8 @@ bool configureWorldGraph(InteropRenderer* r, const std::vector<std::string>& sou
             discard();
             return false;
         }
+        pass.readsDepth = depthBinding(pixel) != DepthBinding::None
+                || (passVertex && depthBinding(passVertex) != DepthBinding::None);
         D3D12_GRAPHICS_PIPELINE_STATE_DESC description = {};
         description.pRootSignature = r->graph.rootSignature;
         ID3DBlob* selected = customVertex ? passVertex : vertex;
@@ -3749,6 +3785,7 @@ bool configureWorldGraph(InteropRenderer* r, const std::vector<std::string>& sou
     for (auto& pass : r->worldPasses) release(pass.pipeline);
     r->worldPasses = std::move(candidates);
     resetFlippedWorldPass(r);
+    releaseSceneDepthPasses(r);
     r->graph.descriptorKeys.fill(0);
     if (!r->extensionTargets[0] || !r->extensionTargets[1] || !r->extensionRtvHeap || !r->extensionSrvHeap) {
         releaseExtensionResources(r);
@@ -3797,17 +3834,11 @@ void resetFlippedWorldPass(InteropRenderer* r) {
 // is negated: with an even height the 2x2 quads hold the same pixel pairs, upside down, so every derivative keeps its
 // magnitude and ddy only changes sign. Anything this cannot prove keeps the copy: compute or multi-output passes,
 // SV_Position spelled other ways, a custom vertex shader that is not a plain passVertex(uint : SV_VertexID).
-bool buildFlippedWorldPass(InteropRenderer* r, UINT width, UINT height) {
-    if (r->flippedTried && r->flippedWidth == width && r->flippedHeight == height) return r->flippedWorldPass != nullptr;
-    release(r->flippedWorldPass);
-    r->flippedTried = true;
-    r->flippedWidth = width;
-    r->flippedHeight = height;
-    auto refuse = [&](const std::string& why) { r->flippedStatus = "copy (" + why + ")"; return false; };
-    if (r->worldPasses.empty()) return refuse("no world pass");
-    const ExtensionPass& pass = r->worldPasses.back();
+// source: the pass's own, or its sceneDepthSource (wrappedDepth: then every depth read must go through the wrapper).
+bool compileFlippedWorldPass(InteropRenderer* r, const ExtensionPass& pass, const std::string& source, bool wrappedDepth,
+        UINT width, UINT height, ID3D12PipelineState** out, std::string& status) {
+    auto refuse = [&](const std::string& why) { status = "copy (" + why + ")"; return false; };
     if (pass.compute || pass.hdr || pass.outputCount != 1 || pass.outputs[0] >= 0) return refuse("last pass is not a single rgba8 chain output");
-    const std::string& source = pass.source;
     // With an odd height the flipped quads pair different rows: only a pass without derivatives stays exact.
     static const std::regex derivatives(R"(\bdd[xy](_fine|_coarse)?\s*\(|\bfwidth\s*\(|\.Sample(Bias|Cmp)?\s*\(|CalculateLevelOfDetail)");
     // Odd height with derivatives: the 2x2 quads pair each row with the one above instead of below, so a derivative is
@@ -3882,6 +3913,11 @@ bool buildFlippedWorldPass(InteropRenderer* r, UINT width, UINT height) {
         return refuse("variant does not compile: " + error);
     }
     release(log);
+    if (wrappedDepth && (depthBinding(vertex) == DepthBinding::Other || depthBinding(pixel) == DepthBinding::Other)) {
+        release(vertex);
+        release(pixel);
+        return refuse("depth read outside the wrapper");
+    }
     D3D12_GRAPHICS_PIPELINE_STATE_DESC description = {};
     description.pRootSignature = r->graph.rootSignature;
     description.VS = {vertex->GetBufferPointer(), vertex->GetBufferSize()};
@@ -3904,11 +3940,11 @@ bool buildFlippedWorldPass(InteropRenderer* r, UINT width, UINT height) {
     description.SampleDesc.Count = 1;
     std::wstring name = L"direct.world.flipped." + std::to_wstring(std::hash<std::string>{}(source)) + L"."
             + std::to_wstring(width) + L"x" + std::to_wstring(height) + L".v1";
-    result = createCachedPipeline(r, name.c_str(), description, &r->flippedWorldPass);
+    result = createCachedPipeline(r, name.c_str(), description, out);
     release(vertex);
     release(pixel);
     if (FAILED(result)) {
-        r->flippedWorldPass = nullptr;
+        *out = nullptr;
         return refuse("variant pipeline creation failed");
     }
     if (!r->sceneRtvHeap) {
@@ -3916,12 +3952,174 @@ bool buildFlippedWorldPass(InteropRenderer* r, UINT width, UINT height) {
         heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
         heap.NumDescriptors = 1;
         if (FAILED(r->device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&r->sceneRtvHeap)))) {
-            release(r->flippedWorldPass);
+            release(*out);
             return refuse("no descriptor heap");
         }
     }
-    r->flippedStatus = customVertex ? "direct (custom vertex)" : "direct";
+    status = customVertex ? "direct (custom vertex)" : "direct";
     return true;
+}
+
+bool buildFlippedWorldPass(InteropRenderer* r, UINT width, UINT height) {
+    if (r->flippedTried && r->flippedWidth == width && r->flippedHeight == height) return r->flippedWorldPass != nullptr;
+    release(r->flippedWorldPass);
+    r->flippedTried = true;
+    r->flippedWidth = width;
+    r->flippedHeight = height;
+    if (r->worldPasses.empty()) { r->flippedStatus = "copy (no world pass)"; return false; }
+    const ExtensionPass& pass = r->worldPasses.back();
+    return compileFlippedWorldPass(r, pass, pass.source, false, width, height, &r->flippedWorldPass, r->flippedStatus);
+}
+
+void releaseSceneDepthPasses(InteropRenderer* r) {
+    for (auto*& pipeline : r->sceneDepthPasses) release(pipeline);
+    r->sceneDepthPasses.clear();
+    r->sceneDepthFlipsLast = r->sceneDepthTried = r->sceneDepthReady = false;
+    r->sceneDepthStatus.clear();
+    r->offeredDepth = nullptr;
+}
+
+// The pass source with its depth input (t1) replaced by an object whose only operation is Load(int3), reading row
+// height - 1 - y of the backend's bottom-up depth: the texel the exported copy has at row y, bit for bit (no filtering
+// is involved). Any other use of the input (Sample, Gather, operator[], GetDimensions, passing it to a function) no
+// longer compiles, and depthBinding then proves that no other declaration reads t1. Both keep the exported copy.
+// The replacement stays on one line, so a declaration inside a comment stays a comment.
+bool sceneDepthSource(const std::string& source, UINT height, std::string& out) {
+    if (source.find("DirectSceneDepth") != std::string::npos) return false;
+    static const std::regex declaration(
+            R"(\bTexture2D\s*(?:<\s*(\w+)\s*>)?\s+(\w+)\s*:\s*register\s*\(\s*t1\s*(?:,\s*space0\s*)?\)\s*;)");
+    out.clear();
+    auto at = source.cbegin();
+    bool found = false;
+    for (std::sregex_iterator match(source.begin(), source.end(), declaration), end; match != end; ++match) {
+        const std::string type = (*match)[1].matched ? (*match)[1].str() : "float4";
+        out.append(at, (*match)[0].first);
+        out += "Texture2D<" + type + "> " + kSceneDepthRaw + " : register(t1); struct DirectSceneDepth { float directUnused; "
+                + type + " Load(int3 at) { return " + kSceneDepthRaw + ".Load(int3(at.x, " + std::to_string(height - 1)
+                + " - at.y, at.z)); } }; static DirectSceneDepth " + (*match)[2].str() + ";";
+        at = (*match)[0].second;
+        found = true;
+    }
+    out.append(at, source.cend());
+    return found;
+}
+
+// The unflipped variant of a pass: the pass as configured, with the wrapped depth.
+bool compileSceneDepthPass(InteropRenderer* r, const ExtensionPass& pass, const std::string& source,
+        ID3D12PipelineState** out, std::string& why) {
+    const bool customVertex = !pass.compute && hasFullscreenVertexDirective(source);
+    const D3D_SHADER_MACRO macros[] = {{"DIRECT_WORLD_GRAPH", "1"}, {pass.compute ? "DIRECT_COMPUTE" : "DIRECT_GRAPHICS", "1"},
+            {customVertex ? "DIRECT_FULLSCREEN_VERTEX" : nullptr, customVertex ? "1" : nullptr}, {nullptr, nullptr}};
+    auto compileStage = [&](const char* entry, const char* profile, ID3DBlob** code) {
+        ID3DBlob* log = nullptr;
+        const HRESULT result = compilePackStage(r, source, macros, entry, profile, kTerrainCompileFlags, code, &log);
+        if (FAILED(result)) {
+            why = "variant does not compile: "
+                    + (log ? std::string(static_cast<const char*>(log->GetBufferPointer()), log->GetBufferSize()) : std::string());
+            if (why.size() > 300) why.resize(300);
+        } else if (depthBinding(*code) == DepthBinding::Other) {
+            why = "depth read outside the wrapper";
+        }
+        release(log);
+        if (why.empty()) return true;
+        release(*code);
+        return false;
+    };
+    if (pass.compute) {
+        ID3DBlob* code = nullptr;
+        if (!compileStage("main", "cs_5_1", &code)) return false;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC description = {};
+        description.pRootSignature = r->graph.rootSignature;
+        description.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+        const HRESULT result = r->device->CreateComputePipelineState(&description, IID_PPV_ARGS(out));
+        release(code);
+        if (FAILED(result)) { *out = nullptr; why = "pipeline creation failed"; }
+        return SUCCEEDED(result);
+    }
+    ID3DBlob* vertex = nullptr;
+    ID3DBlob* pixel = nullptr;
+    const bool compiled = (customVertex ? compileStage("passVertex", "vs_5_1", &vertex)
+            : SUCCEEDED(D3DCompile(kExtensionVertexShader, sizeof(kExtensionVertexShader) - 1, nullptr, nullptr, nullptr,
+                    "vsMain", "vs_5_1", kTerrainCompileFlags, 0, &vertex, nullptr)))
+            && compileStage("main", "ps_5_1", &pixel);
+    if (!compiled) {
+        if (why.empty()) why = "vertex shader compilation failed";
+        release(vertex);
+        release(pixel);
+        return false;
+    }
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC description = {};
+    description.pRootSignature = r->graph.rootSignature;
+    description.VS = {vertex->GetBufferPointer(), vertex->GetBufferSize()};
+    description.PS = {pixel->GetBufferPointer(), pixel->GetBufferSize()};
+    auto& blend = description.BlendState.RenderTarget[0];
+    blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    blend.SrcBlend = blend.SrcBlendAlpha = D3D12_BLEND_ONE;
+    blend.DestBlend = blend.DestBlendAlpha = D3D12_BLEND_ZERO;
+    blend.BlendOp = blend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+    blend.LogicOp = D3D12_LOGIC_OP_NOOP;
+    description.SampleMask = UINT_MAX;
+    description.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    description.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    description.RasterizerState.DepthClipEnable = TRUE;
+    description.DepthStencilState.DepthEnable = FALSE;
+    description.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    description.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    description.NumRenderTargets = pass.outputCount;
+    for (UINT j = 0; j < pass.outputCount; ++j) {
+        const int output = pass.outputs[j];
+        description.RTVFormats[j] = output < 0 ? (pass.hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : kColorFormat)
+                : r->graph.specs[output].format;
+    }
+    description.SampleDesc.Count = 1;
+    std::wstring name = L"direct.world.depth." + std::to_wstring(std::hash<std::string>{}(source));
+    for (UINT j = 0; j < pass.outputCount; ++j) name += L"." + std::to_wstring(static_cast<int>(description.RTVFormats[j]));
+    name += L".v1";
+    const HRESULT result = createCachedPipeline(r, name.c_str(), description, out);
+    release(vertex);
+    release(pixel);
+    if (FAILED(result)) { *out = nullptr; why = "pipeline creation failed"; }
+    return SUCCEEDED(result);
+}
+
+// All or nothing: the export leaves the bridge stale, so every pass that reads the depth needs its variant. The last
+// pass also keeps drawing into the scene when it does without this (never trade that copy for this one).
+bool buildSceneDepthPasses(InteropRenderer* r, bool intoScene) {
+    if (r->sceneDepthTried && r->sceneDepthWidth == r->width && r->sceneDepthHeight == r->height
+            && r->sceneDepthIntoScene == intoScene) return r->sceneDepthReady;
+    releaseSceneDepthPasses(r);
+    r->sceneDepthTried = true;
+    r->sceneDepthWidth = r->width;
+    r->sceneDepthHeight = r->height;
+    r->sceneDepthIntoScene = intoScene;
+    auto refuse = [&](const std::string& why) {
+        for (auto*& pipeline : r->sceneDepthPasses) release(pipeline);
+        r->sceneDepthPasses.clear();
+        r->sceneDepthFlipsLast = false;
+        r->sceneDepthStatus = "exported (" + why + ")";
+        return false;
+    };
+    if (r->worldPasses.empty()) return refuse("no world pass");
+    r->sceneDepthPasses.assign(r->worldPasses.size(), nullptr);
+    for (size_t p = 0; p < r->worldPasses.size(); ++p) {
+        const ExtensionPass& pass = r->worldPasses[p];
+        if (!pass.readsDepth) continue;
+        const std::string label = "pass " + std::to_string(p) + ": ";
+        std::string source, why;
+        if (!sceneDepthSource(pass.source, r->height, source)) return refuse(label + "unrecognized depth declaration");
+        if (intoScene && p + 1 == r->worldPasses.size()) {
+            std::string status;
+            if (compileFlippedWorldPass(r, pass, source, true, r->width, r->height, &r->sceneDepthPasses[p], status)) {
+                r->sceneDepthFlipsLast = true;
+                r->flippedStatus = status;
+                continue;
+            }
+            if (buildFlippedWorldPass(r, r->width, r->height)) return refuse(label + "no row-flipped variant, " + status);
+        }
+        if (!compileSceneDepthPass(r, pass, source, &r->sceneDepthPasses[p], why)) return refuse(label + why);
+    }
+    r->sceneDepthStatus = "read in place";
+    return r->sceneDepthReady = true;
 }
 
 // Records the configured world passes. Bindings: t0 chain input, t1 scene depth, t2 original color,
@@ -3938,7 +4136,10 @@ bool recordWorldGraph(InteropRenderer* r, FrameSlot& slot, UINT64 frameIndex, co
     list->SetGraphicsRootSignature(g.rootSignature);
     list->SetComputeRootSignature(g.rootSignature);
     list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    ID3D12Resource* depth = bridgeDepth ? r->depthBridge : r->depthTarget;
+    // DX12 alone: the scene's own depth, through the row-mirroring variants. The backend keeps it in kGraphRead.
+    const bool sceneDepth = forwardColor && bridgeDepth && r->offeredDepth && r->sceneDepthReady
+            && r->sceneDepthPasses.size() == r->worldPasses.size();
+    ID3D12Resource* depth = sceneDepth ? r->offeredDepth : bridgeDepth ? r->depthBridge : r->depthTarget;
     std::vector<D3D12_RESOURCE_BARRIER> barriers;
     auto flush = [&]() {
         if (!barriers.empty()) list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
@@ -3946,12 +4147,15 @@ bool recordWorldGraph(InteropRenderer* r, FrameSlot& slot, UINT64 frameIndex, co
     };
     barriers.push_back(transition(r->colorTarget, D3D12_RESOURCE_STATE_RENDER_TARGET, kGraphRead));
     const auto depthRest = bridgeDepth ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_DEPTH_WRITE;
-    barriers.push_back(transition(depth, depthRest, kGraphRead));
+    if (!sceneDepth) barriers.push_back(transition(depth, depthRest, kGraphRead));
     std::array<D3D12_RESOURCE_STATES, kPassTargets> chainStates;
     chainStates.fill(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     // DX12 alone: the last pass draws into the backend's scene (see buildFlippedWorldPass).
-    ID3D12Resource* scene = forwardColor && r->offeredScene && buildFlippedWorldPass(r, r->width, r->height)
+    const bool lastReadsSceneDepth = sceneDepth && r->sceneDepthPasses.back() != nullptr;
+    ID3D12Resource* scene = forwardColor && r->offeredScene
+            && (lastReadsSceneDepth ? r->sceneDepthFlipsLast : buildFlippedWorldPass(r, r->width, r->height))
             ? r->offeredScene : nullptr;
+    if (lastReadsSceneDepth && r->sceneDepthFlipsLast && !scene) return false; // the only variant draws into the scene
     bool wroteScene = false;
     const UINT8 descriptorKey = static_cast<UINT8>(1 + g.parity + (bridgeDepth ? 2 : 0));
     flush();
@@ -4025,7 +4229,8 @@ bool recordWorldGraph(InteropRenderer* r, FrameSlot& slot, UINT64 frameIndex, co
             if (!outputs[j]) return false;
         }
         const UINT table = (r->slotIndex * kMaxWorldPasses + p) * kGraphTable;
-        if (g.descriptorKeys[r->slotIndex] != descriptorKey) {
+        // The scene depth belongs to the backend, which may replace it: its tables are written every frame.
+        if (sceneDepth || g.descriptorKeys[r->slotIndex] != descriptorKey) {
             g.descriptorKeys[r->slotIndex] = 0; // a partially rewritten table must never be reused
             auto cpu = cpuBase;
             cpu.ptr += static_cast<SIZE_T>(table) * g.srvIncrement;
@@ -4091,7 +4296,8 @@ bool recordWorldGraph(InteropRenderer* r, FrameSlot& slot, UINT64 frameIndex, co
         srvTable.ptr += static_cast<UINT64>(table) * g.srvIncrement;
         auto uavTable = srvTable;
         uavTable.ptr += static_cast<UINT64>(kGraphSrvs) * g.srvIncrement;
-        list->SetPipelineState(scene && p + 1 == r->worldPasses.size() ? r->flippedWorldPass : pass.pipeline);
+        list->SetPipelineState(sceneDepth && r->sceneDepthPasses[p] ? r->sceneDepthPasses[p]
+                : scene && p + 1 == r->worldPasses.size() ? r->flippedWorldPass : pass.pipeline);
         if (pass.compute) {
             list->SetComputeRootConstantBufferView(0, cbv);
             list->SetComputeRoot32BitConstants(1, kGraphRootConstants, sizes, 0);
@@ -4147,7 +4353,7 @@ bool recordWorldGraph(InteropRenderer* r, FrameSlot& slot, UINT64 frameIndex, co
             barriers.push_back(transition(r->extensionTargets[t], chainStates[t], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
         }
     }
-    barriers.push_back(transition(depth, kGraphRead, depthRest));
+    if (!sceneDepth) barriers.push_back(transition(depth, kGraphRead, depthRest));
     flush();
     if (timestamps) {
         list->EndQuery(timestamps, D3D12_QUERY_TYPE_TIMESTAMP, firstQuery + 2);
@@ -4155,7 +4361,7 @@ bool recordWorldGraph(InteropRenderer* r, FrameSlot& slot, UINT64 frameIndex, co
                 r->worldTimestampReadback, firstQuery * sizeof(UINT64));
     }
     if (FAILED(list->Close())) return false;
-    g.descriptorKeys[r->slotIndex] = descriptorKey;
+    g.descriptorKeys[r->slotIndex] = sceneDepth ? 0 : descriptorKey;
     return true;
 }
 
@@ -5625,7 +5831,7 @@ static jint renderWorld(JNIEnv* env, jfloatArray uniforms, jlong frameIndex, boo
     r->lastWorldWroteScene = false;
     bool recorded = recordWorldGraph(r, slot, static_cast<UINT64>(frameIndex), values, worldTimer, worldQuery,
             r->directBridge, forwardColor ? &output : nullptr);
-    r->offeredScene = nullptr; // one world frame only
+    r->offeredScene = r->offeredDepth = nullptr; // one world frame only
     if(!recorded){throwJava(env,"World pass recording failed");return -1;}
     ID3D12CommandList* lists[]={r->extensionList};r->queue->ExecuteCommandLists(1,lists);
     // World passes only sample depth. interopDepth still contains the scene depth imported above.
@@ -5764,6 +5970,15 @@ void directOfferWorldScene(ID3D12Resource* color, D3D12_RESOURCE_STATES state) {
     r->offeredSceneState = state;
 }
 
+bool directCanReadSceneDepth(bool intoScene) {
+    auto* r = g_interopRenderer;
+    return r && r->nativeOnly && g_backendOnly && r->directBridge && buildSceneDepthPasses(r, intoScene);
+}
+
+void directOfferSceneDepth(ID3D12Resource* depth) {
+    if (g_interopRenderer) g_interopRenderer->offeredDepth = depth;
+}
+
 bool directWorldWroteScene(UINT64 readyValue) {
     auto* r = g_interopRenderer;
     return r && readyValue != 0 && r->sceneWrittenFence == readyValue;
@@ -5772,7 +5987,10 @@ bool directWorldWroteScene(UINT64 readyValue) {
 // "direct", "direct (custom vertex)" or "copy (reason)" for the last world pass on DX12 alone; empty before the first try.
 extern "C" JNIEXPORT jstring JNICALL Java_com_redondoguibi_direct_NativeDx12_worldSceneStatus(JNIEnv* env, jclass) {
     auto* r = g_interopRenderer;
-    return env->NewStringUTF(r ? r->flippedStatus.c_str() : "");
+    if (!r) return env->NewStringUTF("");
+    std::string status = r->flippedStatus;
+    if (!r->sceneDepthStatus.empty()) status += (status.empty() ? "scene depth " : "; scene depth ") + r->sceneDepthStatus;
+    return env->NewStringUTF(status.c_str());
 }
 
 // World output for OpenGL (hybrid): acquired by D3D11On12 for WGL registration; 0 when unavailable.

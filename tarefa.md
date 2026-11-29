@@ -196,6 +196,31 @@ Referências conceituais: Enhanced Block Entities, EntityCulling e MoreCulling.
 - Considerar que o culling de shadow casters já foi implementado: reduzir mais draws só é prioridade se reduzir o tempo crítico; preservar casters fora do frustum que afetem sombras visíveis.
 - Aceite: reduzir tempo real dos passes, não apenas o número de comandos. Sem alteração de preset, resolução ou efeitos para maquiar resultados.
 
+> **Status (2026-11-29): parcial. Os passes do pack leem a profundidade direto da cena (Só DX12); ligado por padrão.**
+> - Por que o export custava 1,4–1,7 ms: ele move 32,6 MB por quadro em 1920×1061, e não ~16 (lê cor e profundidade, grava as duas). Uma sonda temporária alternou variantes do passe quadro a quadro, na mesma sessão (300 quadros por variante em cada linha): completo 1,49–1,53 ms; só cor 0,69; só profundidade 0,70; gravar os dois sem ler 0,76–0,81; gravar só a cor 0,30; sem desenho 0,000; barreiras de cor, profundidade e ponte 0,011, 0,001 e 0,001. O timer não inclui espera: o piso é zero, e a espera da entrega entre filas acontece antes de a lista começar. A descompressão da profundidade também não aparece (ela custa o mesmo que a cor). O custo acompanha os dados movidos, o que combina com limite de banda (DDR4-2667 em dois canais, dividida com a CPU) e de preenchimento. A sonda não separa os dois.
+> - Mudança: `exportWorldScene` exporta só a cor, e cada passe de mundo que lê `t1` usa uma variante compilada que lê a profundidade D32 da própria cena, com a linha espelhada (`height - 1 - y`, uma soma inteira). Não há filtro, então cada texel é o mesmo da cópia. `buildSceneDepthPasses` troca a declaração de `t1` por um objeto que só aceita `Load(int3)`. Qualquer outro uso (`Sample`, `[]`, `GetDimensions`, passar como argumento) deixa de compilar, e a reflexão confirma que nada mais lê `t1`. Se um passe não puder, o pack inteiro continua com a cópia, e o motivo sai no log `Direct DX12 last world pass`. Só vale no Só DX12 sem D3D11On12. O híbrido, o modo sombra e a transparência continuam exportando. `-Ddirect.dx12.sceneDepthInPlace=false` desliga (não há opção nova para o usuário).
+> - Pular a gravação da profundidade quando o pack não a lê não ajudaria o Lus nem o Solaris: os dois a leem.
+> - Imagem: `SceneDepthInPlaceTest` (4 testes) compara byte a byte a cena com a cópia e sem ela, com altura par e ímpar, e confere os bits contra a cena conhecida. Cobre compute, HDR, vértice próprio, leitura fora da borda, derivadas, usos que devem recusar e os passes reais do Lus e do Solaris (`DIRECT_TEST_PACKS`). Passou também com a camada de depuração do D3D12 (`DIRECT_TEST_D3D12_DEBUG=1`), sem mensagens além de falta de pipeline na biblioteca em disco. Com um erro proposital de uma linha, 2 dos 4 testes falham. No jogo, uma sonda temporária rodou os passes três vezes no mesmo quadro (cópia, direto, cópia) em 1920×1061: 169 quadros (104 Lus, 65 Solaris) sem nenhum pixel diferente nos 4 canais, e o controle também sem diferença. Para o Solaris, a sonda fixou o número do quadro, que ele usa no ruído.
+> - Capturas de execuções separadas não servem para essa comparação. Elas diferem por horário, animações e itens soltos. Na cópia do mundo com horário, clima e drops congelados, `world-ground` e `world-breaking` ficaram idênticas em todos os pares. Nas cenas com animação, a comparação entre execuções não foi conclusiva; por isso a checagem no mesmo quadro.
+> - Desempenho: Só DX12 + Lus, UHD 630, 1920×1061, distância 12, câmera parada, 3×60 s por rodada, mesmo jar, só a propriedade muda. Média por rodada; os dois primeiros registros dos timers (carregamento) saem em todas as rodadas.
+>   - Jar original, 3 rodadas (duas delas intercaladas no bloco 1): 84,8 FPS (81,2–89,5), export 1,52 ms, present 0,87 ms.
+>   - Bloco 1 (A desligado, B ligado; ordem A B B A A B, com o jar original no meio; Chrome em uso em parte dele): FPS 88,2 → 95,8 (+8,6%); p95 16,4 → 14,6; p99 19,8 → 17,9; export 1,47 → 0,67 ms; intervalo de GPU do quadro 11,13 → 10,24 ms. O ganho no p95/p99 não passou do desvio entre rodadas (1,84 e 2,71 ms). Pelo critério, isso ainda não bastava para ligar por padrão.
+>   - Bloco 2, que decide (3 rodadas de cada lado, ordem B A A B B A, PC ocioso; critério fixado antes: ganho acima do maior desvio em FPS, p95, p99 e export, sem terceiro bloco):
+>
+> | | A (desligado) | B (ligado) | Diferença | Maior desvio |
+> | --- | ---: | ---: | ---: | ---: |
+> | FPS médio | 91,99 | 99,87 | +8,6% | 0,24 |
+> | p95 | 14,75 ms | 13,16 ms | −10,8% | 0,20 ms |
+> | p99 | 17,19 ms | 15,54 ms | −9,6% | 0,35 ms |
+> | Export (GPU) | 1,451 ms | 0,634 ms | −56% | 0,018 ms |
+> | Intervalo de GPU do quadro | 10,68 ms | 9,84 ms | −7,9% | 0,03 ms |
+> | Passes do pack | 2,718 ms | 2,720 ms | igual | 0,003 ms |
+> | Present | 0,754 ms | 0,751 ms | igual | 0,009 ms |
+>
+> - Testes (29/11, sem cache do Gradle): `gradlew build` com 99 testes unitários, 0 falhas e 1 pulado (`GlTerrainLogicTest.runsBridgeSmallGapsOnly`, sem relação); `nativeSmokeTest` 1/1; `direct_shadow_culling_test` 120.000 caixas e 0 violações; `graphicsTest` 64/64.
+> - Não medido: FPS com Solaris, exploração, tela cheia, outras GPUs e o FPS do híbrido (ele recebe as duas opções desligadas). A variante inclui a altura, então redimensionar a janela recompila os passes; o tempo dessa recompilação também não foi medido. O Mellow é GLSL e não usa os passes nativos.
+> - Falta: o export da cor (0,63 ms) e o blit do present (0,75 ms). Eliminar o da cor exige trocar a textura da cena entre quadros, porque o último passe grava nela enquanto lê a cópia. Nos packs que usam `SampleLevel` na cor, também é preciso provar que a filtragem espelhada dá o mesmo resultado. Nenhum dos dois foi tentado.
+
 ### [ ] D13 — Culling GPU-driven e compactação indireta (experimental)
 
 - Construir a partir de `ExecuteIndirect` já implementado; avaliar HZB conservativo, compactação de draws e geração de comandos na GPU em cenas ocluídas/grandes.
