@@ -1,0 +1,359 @@
+package com.redondoguibi.direct.optimization;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import java.io.IOException;
+import java.io.InputStream;
+
+import org.junit.jupiter.api.Test;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.tree.AbstractInsnNode;
+import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.MethodInsnNode;
+import org.objectweb.asm.tree.MethodNode;
+import org.objectweb.asm.tree.TypeInsnNode;
+
+/**
+ * Mixins are not applied in unit tests, so their targets are checked against the real Minecraft
+ * 1.21.1 / NeoForge 21.1 bytecode on the test classpath instead: every method, field and invoked
+ * instruction named by an optimization mixin must exist with the exact descriptor and owner. A
+ * renamed or patched target fails here instead of silently skipping the optimization in game.
+ */
+class OptimizationMixinTargetsTest {
+    private static ClassNode load(String internalName) throws IOException {
+        try (InputStream stream = OptimizationMixinTargetsTest.class.getClassLoader().getResourceAsStream(internalName + ".class")) {
+            assertNotNull(stream, "target class missing from the classpath: " + internalName);
+            ClassNode node = new ClassNode();
+            new ClassReader(stream).accept(node, 0);
+            return node;
+        }
+    }
+
+    private static MethodNode method(ClassNode owner, String name, String descriptor) {
+        return owner.methods.stream().filter(m -> m.name.equals(name) && m.desc.equals(descriptor)).findFirst()
+                .orElseThrow(() -> new AssertionError(owner.name + "." + name + descriptor + " not found"));
+    }
+
+    private static void field(ClassNode owner, String name, String descriptor, boolean expectFinal) {
+        var field = owner.fields.stream().filter(f -> f.name.equals(name)).findFirst()
+                .orElseThrow(() -> new AssertionError(owner.name + "." + name + " not found"));
+        assertEquals(descriptor, field.desc, owner.name + "." + name);
+        assertEquals(expectFinal, (field.access & Opcodes.ACC_FINAL) != 0, owner.name + "." + name + " finality (@Final/@Mutable)");
+    }
+
+    private static long invocations(MethodNode method, int opcode, String owner, String name, String descriptor) {
+        long count = 0;
+        for (AbstractInsnNode instruction : method.instructions) {
+            if (instruction instanceof MethodInsnNode call && call.getOpcode() == opcode
+                    && call.owner.equals(owner) && call.name.equals(name) && call.desc.equals(descriptor)) count++;
+        }
+        return count;
+    }
+
+    @Test
+    void biomeTemperature() throws IOException {
+        ClassNode biome = load("net/minecraft/world/level/biome/Biome");
+        method(biome, "getTemperature", "(Lnet/minecraft/core/BlockPos;)F");
+        method(biome, "getHeightAdjustedTemperature", "(Lnet/minecraft/core/BlockPos;)F");
+    }
+
+    @Test
+    void classInstanceMultiMap() throws IOException {
+        ClassNode map = load("net/minecraft/util/ClassInstanceMultiMap");
+        method(map, "<init>", "(Ljava/lang/Class;)V");
+        method(map, "find", "(Ljava/lang/Class;)Ljava/util/Collection;");
+        field(map, "byClass", "Ljava/util/Map;", true);
+    }
+
+    @Test
+    void trackedEntity() throws IOException {
+        ClassNode tracked = load("net/minecraft/server/level/ChunkMap$TrackedEntity");
+        assertTrue(tracked.methods.stream().anyMatch(m -> m.name.equals("<init>")));
+        field(tracked, "seenBy", "Ljava/util/Set;", true);
+    }
+
+    @Test
+    void threadPriorities() throws IOException {
+        MethodNode makeExecutor = method(load("net/minecraft/Util"), "makeExecutor", "(Ljava/lang/String;)Ljava/util/concurrent/ExecutorService;");
+        assertEquals(1, invocations(makeExecutor, Opcodes.INVOKESPECIAL, "java/util/concurrent/ForkJoinPool", "<init>",
+                "(ILjava/util/concurrent/ForkJoinPool$ForkJoinWorkerThreadFactory;Ljava/lang/Thread$UncaughtExceptionHandler;Z)V"));
+        assertTrue(load("net/minecraft/client/server/IntegratedServer").methods.stream().anyMatch(m -> m.name.equals("<init>")));
+        method(load("net/minecraft/server/MinecraftServer"), "getRunningThread", "()Ljava/lang/Thread;");
+    }
+
+    @Test
+    void blockStateCacheArrays() throws IOException {
+        ClassNode cache = load("net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase$Cache");
+        MethodNode constructor = cache.methods.stream().filter(m -> m.name.equals("<init>")).findFirst().orElseThrow();
+        assertTrue(invocations(constructor, Opcodes.INVOKESTATIC, "net/minecraft/world/level/block/SupportType", "values",
+                "()[Lnet/minecraft/world/level/block/SupportType;") >= 1);
+        assertEquals(1, invocations(constructor, Opcodes.INVOKESTATIC, "net/minecraft/core/Direction$Axis", "values",
+                "()[Lnet/minecraft/core/Direction$Axis;"));
+    }
+
+    @Test
+    void stateHolderNeighbours() throws IOException {
+        ClassNode holder = load("net/minecraft/world/level/block/state/StateHolder");
+        method(holder, "populateNeighbours", "(Ljava/util/Map;)V");
+        field(holder, "neighbours", "Lcom/google/common/collect/Table;", false);
+    }
+
+    @Test
+    void multipartDeduplication() throws IOException {
+        method(load("net/minecraft/client/renderer/block/model/multipart/Selector"), "getPredicate",
+                "(Lnet/minecraft/world/level/block/state/StateDefinition;)Ljava/util/function/Predicate;");
+        MethodNode build = method(load("net/minecraft/client/resources/model/MultiPartBakedModel$Builder"), "build",
+                "()Lnet/minecraft/client/resources/model/BakedModel;");
+        boolean news = false;
+        for (AbstractInsnNode instruction : build.instructions)
+            news |= instruction instanceof TypeInsnNode type && type.getOpcode() == Opcodes.NEW
+                    && type.desc.equals("net/minecraft/client/resources/model/MultiPartBakedModel");
+        assertTrue(news, "Builder.build must construct MultiPartBakedModel directly");
+        assertEquals(1, invocations(build, Opcodes.INVOKESPECIAL, "net/minecraft/client/resources/model/MultiPartBakedModel", "<init>", "(Ljava/util/List;)V"));
+        ClassNode model = load("net/minecraft/client/resources/model/MultiPartBakedModel");
+        method(model, "getSelectors", "(Lnet/minecraft/world/level/block/state/BlockState;)Ljava/util/BitSet;");
+        field(model, "selectors", "Ljava/util/List;", true);
+        method(load("net/minecraft/client/resources/model/ModelBakery"), "bakeModels",
+                "(Lnet/minecraft/client/resources/model/ModelBakery$TextureGetter;)V");
+    }
+
+    private static final String RENDER_LEVEL = "(Lnet/minecraft/client/DeltaTracker;ZLnet/minecraft/client/Camera;"
+            + "Lnet/minecraft/client/renderer/GameRenderer;Lnet/minecraft/client/renderer/LightTexture;"
+            + "Lorg/joml/Matrix4f;Lorg/joml/Matrix4f;)V";
+
+    @Test
+    void entitySectionCulling() throws IOException {
+        ClassNode levelRenderer = load("net/minecraft/client/renderer/LevelRenderer");
+        MethodNode renderLevel = method(levelRenderer, "renderLevel", RENDER_LEVEL);
+        // Exactly one call: the entity loop's test. The wrapper relies on not touching any other caller.
+        assertEquals(1, invocations(renderLevel, Opcodes.INVOKEVIRTUAL, "net/minecraft/client/renderer/entity/EntityRenderDispatcher",
+                "shouldRender", "(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/client/renderer/culling/Frustum;DDD)Z"));
+        field(levelRenderer, "visibleSections", "Lit/unimi/dsi/fastutil/objects/ObjectArrayList;", true);
+        field(levelRenderer, "viewArea", "Lnet/minecraft/client/renderer/ViewArea;", false);
+        field(levelRenderer, "level", "Lnet/minecraft/client/multiplayer/ClientLevel;", false);
+        field(levelRenderer, "minecraft", "Lnet/minecraft/client/Minecraft;", true);
+        field(levelRenderer, "entityRenderDispatcher", "Lnet/minecraft/client/renderer/entity/EntityRenderDispatcher;", true);
+        method(load("net/minecraft/client/renderer/ViewArea"), "getRenderSectionAt",
+                "(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/client/renderer/chunk/SectionRenderDispatcher$RenderSection;");
+        method(load("net/minecraft/client/renderer/chunk/SectionRenderDispatcher$RenderSection"), "getOrigin",
+                "()Lnet/minecraft/core/BlockPos;");
+        // The renderer classes treated as plain must keep the descriptor the override scan looks for.
+        method(load("net/minecraft/client/renderer/entity/EntityRenderer"), "shouldRender",
+                "(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/client/renderer/culling/Frustum;DDD)Z");
+        method(load("net/minecraft/client/Minecraft"), "shouldEntityAppearGlowing", "(Lnet/minecraft/world/entity/Entity;)Z");
+    }
+
+    @Test
+    void solidNeighbourFaces() throws IOException {
+        MethodNode shouldRenderFace = method(load("net/minecraft/world/level/block/Block"), "shouldRenderFace",
+                "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/BlockGetter;"
+                        + "Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/Direction;Lnet/minecraft/core/BlockPos;)Z");
+        long pairKeys = 0;
+        for (AbstractInsnNode instruction : shouldRenderFace.instructions)
+            if (instruction instanceof TypeInsnNode type && type.getOpcode() == Opcodes.NEW
+                    && type.desc.equals("net/minecraft/world/level/block/Block$BlockStatePairKey")) pairKeys++;
+        assertEquals(1, pairKeys, "one occlusion cache key per call");
+        // The skipRendering / hidesNeighborFace / canOcclude checks must precede the key (the shortcut
+        // only answers inside the canOcclude branch).
+        int canOcclude = -1, key = -1, index = 0;
+        for (AbstractInsnNode instruction : shouldRenderFace.instructions) {
+            if (instruction instanceof MethodInsnNode call && call.name.equals("canOcclude") && canOcclude < 0) canOcclude = index;
+            if (instruction instanceof TypeInsnNode type && type.getOpcode() == Opcodes.NEW && key < 0) key = index;
+            index++;
+        }
+        assertTrue(canOcclude >= 0 && canOcclude < key);
+        // Exactly two BlockState locals in scope: the parameter (ordinal 0) and the neighbour (ordinal 1).
+        long stateLocals = shouldRenderFace.localVariables.stream()
+                .filter(local -> local.desc.equals("Lnet/minecraft/world/level/block/state/BlockState;")).count();
+        assertEquals(2, stateLocals);
+        ClassNode stateBase = load("net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase");
+        method(stateBase, "isSolidRender", "(Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;)Z");
+        method(stateBase, "getFaceOcclusionShape",
+                "(Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/Direction;)Lnet/minecraft/world/phys/shapes/VoxelShape;");
+    }
+
+    @Test
+    void flatGuiItems() throws IOException {
+        ClassNode itemRenderer = load("net/minecraft/client/renderer/entity/ItemRenderer");
+        MethodNode render = method(itemRenderer, "render", "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/item/ItemDisplayContext;"
+                + "ZLcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/MultiBufferSource;IILnet/minecraft/client/resources/model/BakedModel;)V");
+        assertEquals(1, invocations(render, Opcodes.INVOKEVIRTUAL, "net/minecraft/client/renderer/entity/ItemRenderer", "renderModelLists",
+                "(Lnet/minecraft/client/resources/model/BakedModel;Lnet/minecraft/world/item/ItemStack;IILcom/mojang/blaze3d/vertex/PoseStack;Lcom/mojang/blaze3d/vertex/VertexConsumer;)V"));
+        MethodNode quadList = method(itemRenderer, "renderQuadList", "(Lcom/mojang/blaze3d/vertex/PoseStack;Lcom/mojang/blaze3d/vertex/VertexConsumer;"
+                + "Ljava/util/List;Lnet/minecraft/world/item/ItemStack;II)V");
+        assertTrue((quadList.access & Opcodes.ACC_PUBLIC) != 0, "renderQuadList is called from the wrapper");
+        // Vanilla's renderModelLists order: the six directions, then the unculled list.
+        MethodNode modelLists = method(itemRenderer, "renderModelLists",
+                "(Lnet/minecraft/client/resources/model/BakedModel;Lnet/minecraft/world/item/ItemStack;IILcom/mojang/blaze3d/vertex/PoseStack;Lcom/mojang/blaze3d/vertex/VertexConsumer;)V");
+        assertEquals(2, invocations(modelLists, Opcodes.INVOKEINTERFACE, "net/minecraft/client/resources/model/BakedModel", "getQuads",
+                "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/core/Direction;Lnet/minecraft/util/RandomSource;)Ljava/util/List;"));
+        method(load("net/minecraft/client/renderer/GameRenderer"), "renderLevel", "(Lnet/minecraft/client/DeltaTracker;)V");
+        field(load("net/minecraft/client/renderer/block/model/ItemTransforms"), "gui", "Lnet/minecraft/client/renderer/block/model/ItemTransform;", true);
+        field(load("net/minecraft/client/renderer/block/model/ItemTransform"), "NO_TRANSFORM", "Lnet/minecraft/client/renderer/block/model/ItemTransform;", true);
+    }
+
+    @Test
+    void animateVisibleTextures() throws IOException {
+        ClassNode ticker = load("net/minecraft/client/renderer/texture/SpriteContents$Ticker");
+        method(ticker, "<init>", "(Lnet/minecraft/client/renderer/texture/SpriteContents;"
+                + "Lnet/minecraft/client/renderer/texture/SpriteContents$AnimatedTexture;"
+                + "Lnet/minecraft/client/renderer/texture/SpriteContents$InterpolationData;)V");
+        MethodNode tick = method(ticker, "tickAndUpload", "(II)V");
+        field(ticker, "frame", "I", false);
+        field(ticker, "subFrame", "I", false);
+        // The skipped path replicates exactly this counter update; uploads go through uploadFrame or interpolation.
+        assertEquals(1, invocations(tick, Opcodes.INVOKEVIRTUAL, "net/minecraft/client/renderer/texture/SpriteContents$AnimatedTexture",
+                "uploadFrame", "(III)V"));
+        ClassNode animated = load("net/minecraft/client/renderer/texture/SpriteContents$AnimatedTexture");
+        field(animated, "frames", "Ljava/util/List;", true);
+        method(animated, "uploadFrame", "(III)V");
+        MethodNode createTicker = method(animated, "createTicker", "()Lnet/minecraft/client/renderer/texture/SpriteTicker;");
+        assertEquals(1, invocations(createTicker, Opcodes.INVOKESPECIAL, "net/minecraft/client/renderer/texture/SpriteContents$Ticker", "<init>",
+                "(Lnet/minecraft/client/renderer/texture/SpriteContents;Lnet/minecraft/client/renderer/texture/SpriteContents$AnimatedTexture;"
+                        + "Lnet/minecraft/client/renderer/texture/SpriteContents$InterpolationData;)V"));
+        ClassNode frameInfo = load("net/minecraft/client/renderer/texture/SpriteContents$FrameInfo");
+        field(frameInfo, "index", "I", true);
+        field(frameInfo, "time", "I", true);
+        ClassNode atlas = load("net/minecraft/client/renderer/texture/TextureAtlas");
+        field(atlas, "texturesByName", "Ljava/util/Map;", false);
+        method(atlas, "upload", "(Lnet/minecraft/client/renderer/texture/SpriteLoader$Preparations;)V");
+        method(atlas, "clearTextureData", "()V");
+        method(atlas, "cycleAnimationFrames", "()V");
+        method(atlas, "location", "()Lnet/minecraft/resources/ResourceLocation;");
+        method(load("com/mojang/blaze3d/vertex/BufferUploader"), "upload",
+                "(Lcom/mojang/blaze3d/vertex/MeshData;)Lcom/mojang/blaze3d/vertex/VertexBuffer;");
+        method(load("net/minecraft/client/renderer/GameRenderer"), "render", "(Lnet/minecraft/client/DeltaTracker;Z)V");
+        method(load("net/minecraft/client/renderer/chunk/SectionCompiler"), "compile",
+                "(Lnet/minecraft/core/SectionPos;Lnet/minecraft/client/renderer/chunk/RenderChunkRegion;"
+                        + "Lcom/mojang/blaze3d/vertex/VertexSorting;Lnet/minecraft/client/renderer/SectionBufferBuilderPack;"
+                        + "Ljava/util/List;)Lnet/minecraft/client/renderer/chunk/SectionCompiler$Results;");
+        field(load("net/minecraft/client/renderer/chunk/SectionCompiler$Results"), "renderedLayers", "Ljava/util/Map;", true);
+        field(load("net/minecraft/client/renderer/LevelRenderer"), "visibleSections", "Lit/unimi/dsi/fastutil/objects/ObjectArrayList;", true);
+    }
+
+    @Test
+    void graphAngleCulling() throws IOException {
+        MethodNode runUpdates = method(load("net/minecraft/client/renderer/SectionOcclusionGraph"), "runUpdates",
+                "(Lnet/minecraft/client/renderer/SectionOcclusionGraph$GraphStorage;Lnet/minecraft/world/phys/Vec3;"
+                        + "Ljava/util/Queue;ZLjava/util/function/Consumer;)V");
+        assertEquals(1, invocations(runUpdates, Opcodes.INVOKEVIRTUAL, "net/minecraft/client/renderer/chunk/SectionRenderDispatcher$CompiledSection",
+                "facesCanSeeEachother", "(Lnet/minecraft/core/Direction;Lnet/minecraft/core/Direction;)Z"));
+        // @Local(ordinal = 0) RenderSection must be the node's own section, declared before the neighbour.
+        var sections = runUpdates.localVariables.stream()
+                .filter(local -> local.desc.equals("Lnet/minecraft/client/renderer/chunk/SectionRenderDispatcher$RenderSection;"))
+                .sorted(java.util.Comparator.comparingInt(local -> local.index)).toList();
+        assertTrue(sections.size() >= 2);
+        int call = -1, index = 0;
+        for (AbstractInsnNode instruction : runUpdates.instructions) {
+            if (instruction instanceof MethodInsnNode m && m.name.equals("facesCanSeeEachother")) call = index;
+            index++;
+        }
+        int own = runUpdates.instructions.indexOf(sections.get(0).start);
+        assertTrue(own < call, "the node section is in scope at the connectivity test");
+        long vec3Args = runUpdates.localVariables.stream().filter(l -> l.desc.equals("Lnet/minecraft/world/phys/Vec3;")
+                && l.index <= 5).count();
+        assertEquals(1, vec3Args, "a single Vec3 parameter: the camera position");
+    }
+
+    @Test
+    void modelPartLookups() throws IOException {
+        method(load("net/minecraft/client/model/HierarchicalModel"), "getAnyDescendantWithName", "(Ljava/lang/String;)Ljava/util/Optional;");
+        method(load("net/minecraft/client/model/HierarchicalModel"), "root", "()Lnet/minecraft/client/model/geom/ModelPart;");
+        ClassNode part = load("net/minecraft/client/model/geom/ModelPart");
+        method(part, "getAllParts", "()Ljava/util/stream/Stream;");
+        field(part, "children", "Ljava/util/Map;", true);
+    }
+
+    @Test
+    void glTerrain() throws IOException {
+        ClassNode levelRenderer = load("net/minecraft/client/renderer/LevelRenderer");
+        MethodNode layer = method(levelRenderer, "renderSectionLayer",
+                "(Lnet/minecraft/client/renderer/RenderType;DDDLorg/joml/Matrix4f;Lorg/joml/Matrix4f;)V");
+        method(levelRenderer, "renderLevel", RENDER_LEVEL);
+        field(levelRenderer, "visibleSections", "Lit/unimi/dsi/fastutil/objects/ObjectArrayList;", true);
+        // The skip hook: one emptiness test per section in the draw loop, with one RenderSection local in scope there.
+        assertEquals(1, invocations(layer, Opcodes.INVOKEVIRTUAL, "net/minecraft/client/renderer/chunk/SectionRenderDispatcher$CompiledSection",
+                "isEmpty", "(Lnet/minecraft/client/renderer/RenderType;)Z"));
+        // The layer ends with this public notification, which the fully replaced path sends itself.
+        assertEquals(1, invocations(layer, Opcodes.INVOKESTATIC, "net/neoforged/neoforge/client/ClientHooks", "dispatchRenderStage",
+                "(Lnet/minecraft/client/renderer/RenderType;Lnet/minecraft/client/renderer/LevelRenderer;Lorg/joml/Matrix4f;"
+                        + "Lorg/joml/Matrix4f;ILnet/minecraft/client/Camera;Lnet/minecraft/client/renderer/culling/Frustum;)V"));
+        method(levelRenderer, "countRenderedSections", "()I");
+        method(levelRenderer, "allChanged", "()V");
+        ClassNode vertexBuffer = load("com/mojang/blaze3d/vertex/VertexBuffer");
+        method(vertexBuffer, "upload", "(Lcom/mojang/blaze3d/vertex/MeshData;)V");
+        method(vertexBuffer, "close", "()V");
+        method(vertexBuffer, "unbind", "()V");
+        method(load("com/mojang/blaze3d/vertex/MeshData"), "close", "()V");
+        method(load("net/minecraft/client/renderer/chunk/SectionCompiler"), "compile",
+                "(Lnet/minecraft/core/SectionPos;Lnet/minecraft/client/renderer/chunk/RenderChunkRegion;"
+                        + "Lcom/mojang/blaze3d/vertex/VertexSorting;Lnet/minecraft/client/renderer/SectionBufferBuilderPack;"
+                        + "Ljava/util/List;)Lnet/minecraft/client/renderer/chunk/SectionCompiler$Results;");
+        // Section layers reach the GPU through exactly this upload, on the render thread.
+        ClassNode dispatcher = load("net/minecraft/client/renderer/chunk/SectionRenderDispatcher");
+        MethodNode upload = dispatcher.methods.stream().filter(m -> m.name.startsWith("lambda$uploadSectionLayer")).findFirst()
+                .orElseThrow(() -> new AssertionError("uploadSectionLayer lambda"));
+        assertEquals(1, invocations(upload, Opcodes.INVOKEVIRTUAL, "com/mojang/blaze3d/vertex/VertexBuffer", "upload",
+                "(Lcom/mojang/blaze3d/vertex/MeshData;)V"));
+        method(load("net/minecraft/client/renderer/ShaderInstance"), "clear", "()V");
+        ClassNode compiled = load("net/minecraft/client/renderer/chunk/SectionRenderDispatcher$CompiledSection");
+        field(compiled, "hasBlocks", "Ljava/util/Set;", true);
+        method(compiled, "hasNoRenderableLayers", "()Z");
+        ClassNode section = load("net/minecraft/client/renderer/chunk/SectionRenderDispatcher$RenderSection");
+        field(section, "buffers", "Ljava/util/Map;", true);
+        method(section, "getBuffer", "(Lnet/minecraft/client/renderer/RenderType;)Lcom/mojang/blaze3d/vertex/VertexBuffer;");
+        // The layer set is filled before the section is published (setCompiled) and only read afterwards.
+        ClassNode rebuild = load("net/minecraft/client/renderer/chunk/SectionRenderDispatcher$RenderSection$RebuildTask");
+        long adds = rebuild.methods.stream().mapToLong(m -> invocations(m, Opcodes.INVOKEINTERFACE, "java/util/Set", "add",
+                "(Ljava/lang/Object;)Z")).sum();
+        assertEquals(1, adds, "one hasBlocks.add, in the rebuild before setCompiled");
+        method(load("net/minecraft/client/renderer/GameRenderer"), "getRendertypeSolidShader", "()Lnet/minecraft/client/renderer/ShaderInstance;");
+    }
+
+    @Test
+    void clientBiomeLookups() throws IOException {
+        ClassNode level = load("net/minecraft/client/multiplayer/ClientLevel");
+        String getBiome = "(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/core/Holder;";
+        MethodNode animate = method(level, "doAnimateTick",
+                "(IIIILnet/minecraft/util/RandomSource;Lnet/minecraft/world/level/block/Block;Lnet/minecraft/core/BlockPos$MutableBlockPos;)V");
+        assertEquals(1, invocations(animate, Opcodes.INVOKEVIRTUAL, "net/minecraft/client/multiplayer/ClientLevel", "getBiome", getBiome));
+        // The looked-up biome is only asked for its ambient particle: getBiome -> Holder.value -> getAmbientParticle.
+        java.util.List<String> calls = new java.util.ArrayList<>();
+        for (AbstractInsnNode instruction : animate.instructions)
+            if (instruction instanceof MethodInsnNode call) calls.add(call.owner + "." + call.name);
+        int at = calls.indexOf("net/minecraft/client/multiplayer/ClientLevel.getBiome");
+        assertEquals(java.util.List.of("net/minecraft/core/Holder.value", "net/minecraft/world/level/biome/Biome.getAmbientParticle"),
+                calls.subList(at + 1, at + 3));
+        method(level, "getUncachedNoiseBiome", "(III)Lnet/minecraft/core/Holder;");
+        MethodNode tint = method(level, "calculateBlockTint",
+                "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/ColorResolver;)I");
+        assertEquals(2, invocations(tint, Opcodes.INVOKEVIRTUAL, "net/minecraft/client/multiplayer/ClientLevel", "getBiome", getBiome));
+        ClassNode manager = load("net/minecraft/world/level/biome/BiomeManager");
+        method(manager, "getNoiseBiomeAtQuart", "(III)Lnet/minecraft/core/Holder;");
+        field(manager, "noiseBiomeSource", "Lnet/minecraft/world/level/biome/BiomeManager$NoiseBiomeSource;", true);
+        // Sky and fog colour reach the cache through getNoiseBiomeAtQuart.
+        long skyLambdas = level.methods.stream().filter(m -> m.name.startsWith("lambda$getSkyColor")).mapToLong(m -> invocations(m,
+                Opcodes.INVOKEVIRTUAL, "net/minecraft/world/level/biome/BiomeManager", "getNoiseBiomeAtQuart", "(III)Lnet/minecraft/core/Holder;")).sum();
+        assertEquals(1, skyLambdas);
+        ClassNode fog = load("net/minecraft/client/renderer/FogRenderer");
+        long fogLambdas = fog.methods.stream().mapToLong(m -> invocations(m, Opcodes.INVOKEVIRTUAL,
+                "net/minecraft/world/level/biome/BiomeManager", "getNoiseBiomeAtQuart", "(III)Lnet/minecraft/core/Holder;")).sum();
+        assertEquals(1, fogLambdas);
+        ClassNode storage = load("net/minecraft/client/multiplayer/ClientChunkCache$Storage");
+        method(storage, "replace", "(ILnet/minecraft/world/level/chunk/LevelChunk;)V");
+        method(storage, "replace", "(ILnet/minecraft/world/level/chunk/LevelChunk;Lnet/minecraft/world/level/chunk/LevelChunk;)Lnet/minecraft/world/level/chunk/LevelChunk;");
+        ClassNode chunk = load("net/minecraft/world/level/chunk/LevelChunk");
+        assertTrue(chunk.methods.stream().anyMatch(m -> m.name.equals("replaceWithPacketData")));
+        method(chunk, "replaceBiomes", "(Lnet/minecraft/network/FriendlyByteBuf;)V");
+        // Every write of a client chunk storage slot goes through replace (the field is only read elsewhere).
+        ClassNode cache = load("net/minecraft/client/multiplayer/ClientChunkCache");
+        for (MethodNode m : cache.methods) {
+            assertEquals(0, invocations(m, Opcodes.INVOKEVIRTUAL, "java/util/concurrent/atomic/AtomicReferenceArray", "set",
+                    "(ILjava/lang/Object;)V"), "ClientChunkCache." + m.name + " writes the storage directly");
+        }
+        ClassNode section = load("net/minecraft/world/level/chunk/LevelChunkSection");
+        field(section, "biomes", "Lnet/minecraft/world/level/chunk/PalettedContainerRO;", false);
+        method(load("net/minecraft/world/level/chunk/PalettedContainerRO"), "maybeHas", "(Ljava/util/function/Predicate;)Z");
+    }
+}

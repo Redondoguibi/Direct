@@ -1,0 +1,198 @@
+package com.redondoguibi.direct.optimization;
+
+import java.io.IOException;
+import java.io.Reader;
+import java.io.Writer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Collections;
+import java.util.EnumMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Properties;
+import java.util.function.Predicate;
+
+/**
+ * Early (pre-mixin) switches for Direct's general game optimizations. NeoForge's ModConfigSpec
+ * loads after classes are transformed, so these live in {@code config/direct-optimizations.properties}.
+ * A feature is skipped when the mod it was modelled on (or a port of it) is installed, so the
+ * same code path is never patched twice. No Minecraft classes are referenced here.
+ */
+public final class OptimizationSettings {
+    public static final String FILE_NAME = "direct-optimizations.properties";
+
+    /** Each feature names its inspiration, the mods that already provide it and its mixins. */
+    public enum Feature {
+        BIOME_TEMPERATURE("lithium.biome_temperature", "Lithium world.temperature_cache",
+                "Computes biome temperatures directly instead of through a per-thread 1024-entry cache.",
+                List.of("lithium", "canary", "radium", "modernfix"), "BiomeTemperatureMixin"),
+        ENTITY_CLASS_MAP("lithium.entity_class_map", "Lithium collections.entity_by_type / entity_filtering",
+                "Identity map for per-class entity lists; repeated lookups skip the class check and lambda.",
+                List.of("lithium", "canary", "radium"), "ClassInstanceMultiMapMixin"),
+        ENTITY_TRACKER("lithium.entity_tracker", "Lithium alloc.entity_tracker",
+                "Entity trackers keep their players in a fastutil identity set.",
+                List.of("lithium", "canary", "radium"), "TrackedEntityMixin"),
+        THREAD_PRIORITIES("modernfix.thread_priorities", "ModernFix perf.thread_priorities",
+                "Background workers and the integrated server run below the render thread's priority.",
+                List.of("modernfix", "smoothboot", "threadtweak"), "UtilExecutorMixin", "IntegratedServerMixin"),
+        BLOCKSTATE_CACHE_ARRAYS("modernfix.blockstate_cache_arrays", "ModernFix perf.cache_blockstate_cache_arrays",
+                "Block-state cache construction reuses enum arrays instead of copying them per state.",
+                List.of("modernfix"), "BlockStateCacheMixin"),
+        EMPTY_NEIGHBOUR_TABLES("modernfix.empty_neighbour_tables", "ModernFix perf.mojang_registry_size",
+                "States without properties share one empty neighbour table.",
+                List.of("modernfix", "ferritecore"), "StateHolderMixin"),
+        MULTIPART_DEDUPLICATION("ferritecore.multipart_deduplication",
+                "FerriteCore cacheMultipartPredicates / multipartDeduplication",
+                "Multipart block models (fences, walls, panes, redstone) are shared across identical states.",
+                List.of("ferritecore", "modernfix"),
+                "SelectorMixin", "MultiPartBuilderMixin", "MultiPartBakedModelMixin", "ModelBakeryMixin"),
+        ENTITY_SECTION_CULLING("sodium.entity_culling", "Sodium SodiumWorldRenderer.isEntityVisible",
+                "Entities whose box touches no visible chunk section (behind terrain, in caves) are not rendered.",
+                List.of("sodium", "embeddium", "rubidium"),
+                "LevelRendererEntityCullingMixin", "RenderSectionVisibilityMixin", "ViewAreaAccessor"),
+        SOLID_NEIGHBOUR_FACES("sodium.solid_neighbour_faces", "Sodium BlockOcclusionCache",
+                "Chunk meshing hides faces against solid full cubes without the occlusion cache lookup and allocation.",
+                List.of("moreculling"), "BlockFaceCullingMixin"),
+        FLAT_GUI_ITEMS("modernfix.flat_gui_items", "ModernFix perf.faster_item_rendering",
+                "Flat items in inventories skip their edge quads, which are invisible when viewed head-on.",
+                List.of("modernfix"),
+                "ItemRendererFlatGuiMixin", "SimpleBakedModelGuiQuadsMixin", "GameRendererLevelScopeMixin"),
+        MODEL_PART_LOOKUPS("embeddium.model_part_lookups", "Embeddium features.render.entity.remove_streams",
+                "Animated mob models look up bones and reset parts without building streams every frame.",
+                List.of("embeddium"), List.of("entity_model_features"), "HierarchicalModelMixin", "ModelPartMixin"),
+        ANIMATE_VISIBLE_TEXTURES("sodium.animate_visible_textures", "Sodium features.textures.animations.tracking",
+                "Animated block textures (water, lava, fire, portals) upload frames only while something on screen uses them.",
+                List.of("sodium", "embeddium", "rubidium"), List.of("flywheel"),
+                "SpriteContentsAnimationMixin", "AnimatedTextureAccessor", "FrameInfoAccessor", "SpriteTickerMixin",
+                "TextureAtlasAnimationMixin", "LevelRendererSectionsAccessor", "SectionCompilerAnimationMixin",
+                "BufferUploaderAnimationMixin", "GameRendererAnimationFrameMixin",
+                "RenderSectionVisibilityMixin", "ViewAreaAccessor"),
+        GRAPH_ANGLE_CULLING("sodium.angle_occlusion", "Sodium OcclusionCuller.getAngleVisibilityMask",
+                "The chunk visibility search drops straight paths through sections that no line of sight can follow.",
+                List.of("sodium", "embeddium", "rubidium"), "SectionOcclusionGraphAngleMixin"),
+        AMBIENT_PARTICLE_BIOMES("direct.ambient_particle_biomes", "Direct (biome palette check before the lookup)",
+                "The random ambient-particle ticks around the player skip the biome lookup where no nearby chunk section"
+                        + " can hold a biome with ambient particles (most of the Overworld).",
+                List.of(), "ClientLevelAmbientParticleMixin", "LevelChunkSectionAmbientMixin"),
+        SKY_FOG_BIOMES("badoptimizations.sky_color_cache", "BadOptimizations sky colour cache (exact variant)",
+                "Sky and fog colour reuse the biome of each of their 216 sampled cells until a client chunk changes.",
+                List.of("badoptimizations"), "BiomeManagerSkyColorMixin", "ClientChunkStorageBiomeEpochMixin",
+                "LevelChunkBiomeEpochMixin", "ClientLevelBiomeEpochMixin"),
+        BIOME_TINT_SAMPLES("sodium.biome_blend_samples", "Sodium BiomeColorCache (sampling part)",
+                "Biome colour blending during chunk meshing reuses the biome of each sampled position (25 per block at"
+                        + " blend radius 2) until a client chunk changes; the blend is unchanged.",
+                List.of("sodium", "embeddium", "rubidium"), "ClientLevelBlockTintMixin", "ClientChunkStorageBiomeEpochMixin",
+                "LevelChunkBiomeEpochMixin", "ClientLevelBiomeEpochMixin"),
+        GL_TERRAIN("direct.gl_terrain", "Sodium chunk renderer (compact vertices, block-face culling, multi-draw)",
+                "While the DX12 terrain is off, solid and cutout blocks are drawn from compact vertices in one buffer:"
+                        + " groups of quads facing away from the camera are never submitted, and each layer is one"
+                        + " indirect multi-draw instead of one draw per chunk section. Needs OpenGL 4.3; stays off when"
+                        + " a resource pack replaces the terrain shaders.",
+                List.of("sodium", "embeddium", "rubidium"), "LevelRendererGlTerrainMixin",
+                "SectionCompilerGlTerrainMixin", "VertexBufferGlTerrainMixin", "MeshDataGlTerrainMixin",
+                "CompiledSectionGlTerrainMixin", "RenderSectionGlTerrainMixin");
+
+        public final String key;
+        public final String inspiration;
+        public final String description;
+        public final List<String> providedBy;
+        /** Mods that rewrite the same structures in an incompatible way. */
+        public final List<String> conflictsWith;
+        public final List<String> mixins;
+
+        Feature(String key, String inspiration, String description, List<String> providedBy, String... mixins) {
+            this(key, inspiration, description, providedBy, List.of(), mixins);
+        }
+
+        Feature(String key, String inspiration, String description, List<String> providedBy,
+                List<String> conflictsWith, String... mixins) {
+            this.key = key;
+            this.inspiration = inspiration;
+            this.description = description;
+            this.providedBy = providedBy;
+            this.conflictsWith = conflictsWith;
+            this.mixins = List.of(mixins);
+        }
+    }
+
+    /** Why a feature is on or off; {@code null} reason means enabled. */
+    public record Decision(boolean enabled, String reason) {}
+
+    private final Map<Feature, Decision> decisions;
+    private final boolean masterEnabled;
+
+    private OptimizationSettings(Map<Feature, Decision> decisions, boolean masterEnabled) {
+        this.decisions = Collections.unmodifiableMap(decisions);
+        this.masterEnabled = masterEnabled;
+    }
+
+    /** Pure decision logic: properties plus a loaded-mod test, no file system. */
+    public static OptimizationSettings resolve(Properties properties, Predicate<String> modLoaded) {
+        boolean master = Boolean.parseBoolean(properties.getProperty("enabled", "true").trim());
+        Map<Feature, Decision> decisions = new EnumMap<>(Feature.class);
+        for (Feature feature : Feature.values()) {
+            String value = properties.getProperty(feature.key, "true").trim();
+            if (!master) {
+                decisions.put(feature, new Decision(false, "all Direct optimizations disabled (enabled=false)"));
+            } else if (!Boolean.parseBoolean(value)) {
+                decisions.put(feature, new Decision(false, "disabled in " + FILE_NAME));
+            } else {
+                String provider = feature.providedBy.stream().filter(modLoaded).findFirst().orElse(null);
+                String conflict = feature.conflictsWith.stream().filter(modLoaded).findFirst().orElse(null);
+                if (provider != null) {
+                    decisions.put(feature, new Decision(false, "already provided by installed mod '" + provider + "'"));
+                } else if (conflict != null) {
+                    decisions.put(feature, new Decision(false, "incompatible with installed mod '" + conflict + "'"));
+                } else {
+                    decisions.put(feature, new Decision(true, null));
+                }
+            }
+        }
+        return new OptimizationSettings(decisions, master);
+    }
+
+    /** Reads (creating with defaults when absent) the properties file. I/O failures keep defaults. */
+    public static OptimizationSettings load(Path configDirectory, Predicate<String> modLoaded) {
+        Properties properties = new Properties();
+        Path file = configDirectory.resolve(FILE_NAME);
+        try {
+            if (Files.isRegularFile(file)) {
+                try (Reader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+                    properties.load(reader);
+                }
+            } else {
+                writeDefaults(file);
+            }
+        } catch (IOException | RuntimeException ignored) {
+            // Defaults (everything on, subject to installed-mod checks) remain in effect.
+        }
+        return resolve(properties, modLoaded);
+    }
+
+    static void writeDefaults(Path file) throws IOException {
+        Files.createDirectories(file.getParent());
+        try (Writer writer = Files.newBufferedWriter(file, StandardCharsets.UTF_8)) {
+            writer.write("# Direct general game optimizations. Restart Minecraft after editing.\n");
+            writer.write("# Each one is skipped automatically when the mod it is modelled on is installed.\n");
+            writer.write("enabled=true\n");
+            for (Feature feature : Feature.values()) {
+                writer.write("\n# " + feature.description + "\n# Inspired by: " + feature.inspiration + "\n");
+                writer.write(feature.key + "=true\n");
+            }
+        }
+    }
+
+    public boolean masterEnabled() { return masterEnabled; }
+    public Decision decision(Feature feature) { return decisions.get(feature); }
+    public boolean enabled(Feature feature) { return decisions.get(feature).enabled(); }
+
+    /**
+     * Mixin class simple name → whether it may apply: some enabled feature lists it (shared helpers,
+     * such as the section visibility stamp, belong to several). Unknown mixins are never applied.
+     */
+    public boolean allowsMixin(String simpleName) {
+        for (Feature feature : Feature.values()) if (feature.mixins.contains(simpleName) && enabled(feature)) return true;
+        return false;
+    }
+}

@@ -1,0 +1,27 @@
+// Injeta apenas os testes de validação do Solaris; fontes e build dos mods não são editados.
+// Direct:    .\gradlew.bat --init-script Solaris/_validacao/validate.gradle validateSolaris
+// Raydiance: .\gradlew.bat --init-script "<Direct>/Solaris/_validacao/validate.gradle" validateSolaris
+def validationScript = gradle.startParameter.initScripts.find { it.name == 'validate.gradle' }
+if (validationScript == null) throw new GradleException('Pass this file through --init-script')
+def solarisRoot = validationScript.canonicalFile.parentFile.parentFile
+
+gradle.projectsEvaluated {
+    def mod = gradle.rootProject
+    def isRaydiance = mod.file('src/main/java/com/redondoguibi/raydiance/Raydiance.java').exists()
+    def isDirect = mod.file('src/main/java/com/redondoguibi/direct/NativeDx12.java').exists()
+    if (!isRaydiance && !isDirect) throw new GradleException('Run in a Raydiance or Direct project')
+    mod.sourceSets.test.java.srcDir(new File(solarisRoot, isRaydiance ? '_validacao/raydiance' : '_validacao/direct'))
+    mod.tasks.withType(Test).configureEach { systemProperty 'solaris.root', solarisRoot.absolutePath }
+    mod.tasks.register('validateSolaris', Test) {
+        group = 'verification'
+        description = 'Loads, compiles and renders the Solaris DX12 shaderpack.'
+        testClassesDirs = mod.sourceSets.test.output.classesDirs
+        classpath = mod.sourceSets.test.runtimeClasspath + mod.configurations.clientLegacyClasspath
+        useJUnitPlatform()
+        filter { includeTestsMatching(isRaydiance ? '*SolarisPackTest' : '*SolarisDirectTest') }
+        systemProperty 'solaris.root', solarisRoot.absolutePath
+        inputs.files(mod.fileTree(new File(solarisRoot, 'solaris')))
+        outputs.upToDateWhen { false }
+        testLogging { showStandardStreams = true; exceptionFormat = 'full' }
+    }
+}
