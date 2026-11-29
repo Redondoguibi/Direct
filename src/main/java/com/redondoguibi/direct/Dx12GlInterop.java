@@ -512,8 +512,7 @@ public final class Dx12GlInterop {
             return false;
         }
         finishSceneForBackend();
-        if (!com.redondoguibi.direct.backend.Dx12Shadow.exportScene(framebuffer)) return false;
-        com.redondoguibi.direct.backend.Dx12Shadow.offerWorldScene(framebuffer);
+        if (!com.redondoguibi.direct.backend.Dx12Shadow.exportWorldScene(framebuffer)) return false;
         // The backend imports the last pass's own target (also in shadow mode, where renderWorldInterop would draw into
         // the world output OpenGL presents).
         int result = NativeDx12.renderWorldForBackend(uniforms, frameIndex);

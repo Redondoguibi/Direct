@@ -548,8 +548,9 @@ public:
     // exportScene: the scene of framebuffer fbo becomes the pack's input (the terrain renderer's color target and its
     // R32F depth bridge, as InteropSceneCapture.capture writes them), then everything recorded so far is submitted and
     // the terrain queue waits for it. handOff (shadow mode): D3D11On12 releases the images first.
+    // depthInPlace (exportWorldScene): only the color is copied; the passes read the scene depth itself.
     // importScene: after the pack frame readyValue, its output replaces the scene (color, and depth when withDepth).
-    bool exportScene(int fbo, bool handOff) {
+    bool exportScene(int fbo, bool handOff, bool depthInPlace = false) {
         DirectTerrainOutput t{};
         if (!directTerrainOutput(&t) || !t.depthBridge) return false;
         auto target = framebuffers.find(fbo);
@@ -562,7 +563,9 @@ public:
             if (!directTerrainHandOff(handOffFence.Get(), ++handOffValue)) throw std::runtime_error("terrain hand-off failed");
             pendingWaits.push_back({handOffFence, handOffValue});
         }
-        ID3D12PipelineState* pso = transferPipeline(Transfer::Export, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_UNKNOWN);
+        ID3D12PipelineState* pso = depthInPlace
+                ? transferPipeline(Transfer::Import, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN)
+                : transferPipeline(Transfer::Export, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_UNKNOWN);
         for (int& slot : terrainRtv) if (slot < 0) slot = take(freeRtvs, rtvNext, 4096);
         D3D12_CPU_DESCRIPTOR_HANDLE targets[2];
         for (UINT i = 0; i < 2; ++i) {
@@ -577,30 +580,43 @@ public:
         device->CreateRenderTargetView(t.depthBridge, &rtvDesc, targets[1]);
         transition(*color, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         transition(*depth, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        barrier(t.depthBridge, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        if (!depthInPlace) barrier(t.depthBridge, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
         gpuBegin();
-        recordTransfer(pso, color->resource.Get(), color->format, depth->resource.Get(), targets, 2, nullptr,
-                color->height, t.width, t.height);
+        recordTransfer(pso, color->resource.Get(), color->format, depthInPlace ? nullptr : depth->resource.Get(), targets,
+                depthInPlace ? 1 : 2, nullptr, color->height, t.width, t.height);
         gpuEnd(kExport);
-        barrier(t.depthBridge, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
+        if (!depthInPlace) barrier(t.depthBridge, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
         submit();
         check(t.queue->Wait(fence.Get(), fenceValue), "terrain queue Wait");
         ++sceneExports;
         return true;
     }
 
-    // Before a world frame: the scene color of fbo may receive the last world pass directly (directOfferWorldScene).
-    bool offerWorldScene(int fbo) {
+    // Before a world frame: exportScene, then what the passes may use in place. Both offers are decided here together,
+    // because the depth variant of the last pass depends on whether it draws into the scene.
+    // intoScene: the scene color may receive the last world pass directly (directOfferWorldScene).
+    // depthInPlace: if every pass allows it (directCanReadSceneDepth), they read the scene depth instead of a copy.
+    bool exportWorldScene(int fbo, bool handOff, bool intoScene, bool depthInPlace) {
+        directOfferWorldScene(nullptr, D3D12_RESOURCE_STATE_COMMON);
+        directOfferSceneDepth(nullptr);
         DirectTerrainOutput t{};
-        if (!directTerrainOutput(&t)) return false;
         auto target = framebuffers.find(fbo);
-        if (fbo == 0 || target == framebuffers.end()) return false;
+        if (fbo == 0 || target == framebuffers.end() || !directTerrainOutput(&t)) return false;
         Texture* color = colorTarget(target->second.color);
-        if (!color || color->width != t.width || color->height != t.height || color->format != DXGI_FORMAT_R8G8B8A8_UNORM)
-            return false;
-        directOfferWorldScene(color->resource.Get(), color->state);
+        Texture* depth = depthTarget(target->second.depth);
+        intoScene = intoScene && color && color->width == t.width && color->height == t.height
+                && color->format == DXGI_FORMAT_R8G8B8A8_UNORM;
+        depthInPlace = depthInPlace && depth && depth->width == t.width && depth->height == t.height
+                && depth->format == DXGI_FORMAT_R32_TYPELESS && directCanReadSceneDepth(intoScene);
+        if (!exportScene(fbo, handOff, depthInPlace)) return false;
+        if (intoScene) directOfferWorldScene(color->resource.Get(), color->state);
+        if (depthInPlace) {
+            directOfferSceneDepth(depth->resource.Get());
+            ++sceneDepthReads;
+        }
         return true;
     }
+    UINT64 sceneDepthReads = 0;
 
     bool importScene(int fbo, UINT64 readyValue, bool withDepth) {
         DirectTerrainOutput t{};
@@ -1855,9 +1871,13 @@ BACKEND(destroy) void JNICALL JNI_NAME(destroy)(JNIEnv*, jclass) {
 }
 // The DX12-only presentation was given up (Dx12Shadow.presentFallback): the terrain renderer hands its images to
 // OpenGL again, and its world passes draw into the shared output OpenGL presents.
-BACKEND(offerWorldScene) jboolean JNICALL JNI_NAME(offerWorldScene)(JNIEnv* env, jclass, jint fbo) {
+BACKEND(exportWorldScene) jboolean JNICALL JNI_NAME(exportWorldScene)(JNIEnv* env, jclass, jint fbo, jboolean handOff,
+        jboolean intoScene, jboolean depthInPlace) {
     jboolean done = JNI_FALSE;
-    guarded(env, [&] { done = g_backend->offerWorldScene(fbo) ? JNI_TRUE : JNI_FALSE; });
+    guarded(env, [&] {
+        done = g_backend->exportWorldScene(fbo, handOff == JNI_TRUE, intoScene == JNI_TRUE, depthInPlace == JNI_TRUE)
+                ? JNI_TRUE : JNI_FALSE;
+    });
     return done;
 }
 BACKEND(offerTerrainScene) jboolean JNICALL JNI_NAME(offerTerrainScene)(JNIEnv* env, jclass, jint fbo) {
@@ -1872,6 +1892,9 @@ BACKEND(offerTranslucentScene) jboolean JNICALL JNI_NAME(offerTranslucentScene)(
 }
 BACKEND(terrainIntoScene) jlong JNICALL JNI_NAME(terrainIntoScene)(JNIEnv*, jclass) {
     return g_backend ? static_cast<jlong>(g_backend->terrainIntoScene) : 0;
+}
+BACKEND(sceneDepthReads) jlong JNICALL JNI_NAME(sceneDepthReads)(JNIEnv*, jclass) {
+    return g_backend ? static_cast<jlong>(g_backend->sceneDepthReads) : 0;
 }
 BACKEND(directSceneImports) jlong JNICALL JNI_NAME(directSceneImports)(JNIEnv*, jclass) {
     return g_backend ? static_cast<jlong>(g_backend->directSceneImports) : 0;

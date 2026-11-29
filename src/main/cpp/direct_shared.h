@@ -39,6 +39,20 @@ void directTerrainBackendOnly(bool enabled);
  */
 void directOfferWorldScene(ID3D12Resource* color, D3D12_RESOURCE_STATES state);
 
+/**
+ * DX12 alone: whether every configured world pass can read the scene depth where it is (bottom-up rows), so the backend
+ * does not have to copy it into the depth bridge. Compiles the variants on first use. intoScene: the last pass will
+ * also be offered the scene color. See buildSceneDepthPasses.
+ */
+bool directCanReadSceneDepth(bool intoScene);
+
+/**
+ * After directCanReadSceneDepth returned true, before that world frame: the scene's D32 depth, in
+ * PIXEL_SHADER_RESOURCE | NON_PIXEL_SHADER_RESOURCE, which the passes read instead of the bridge; null reads the
+ * bridge. Valid for the next world frame only; the renderer leaves its state unchanged.
+ */
+void directOfferSceneDepth(ID3D12Resource* depth);
+
 /** True when world frame readyValue drew its last pass into the offered scene (nothing to import). */
 bool directWorldWroteScene(UINT64 readyValue);
 
