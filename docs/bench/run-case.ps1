@@ -9,7 +9,14 @@ param(
     [int] $TimeoutMinutes = 7,
     [switch] $CapturePhase0,
     # Extra JVM options, e.g. the DX12-only mode: -Ddirect.phase1.shadow=true -Ddirect.phase1.present=true -Ddirect.phase1.skipGl=true
-    [string[]] $JvmArgs = @()
+    # Exploration (benchfps 1.1.0, see build-benchfps.ps1): -Dbenchfps.route=explore flies the player in a straight line
+    # at 11 blocks/s through new chunks (benchfps.speed, benchfps.yaw, benchfps.y, benchfps.pitch adjust it).
+    [string[]] $JvmArgs = @(),
+    # Java heap; the default fits the small stacks, a full modpack needs more.
+    [string] $Heap = "3G",
+    # Window client size. The desktop work area can shrink the height (1080 becomes 1061 on a 1080p screen).
+    [int] $Width = 1920,
+    [int] $Height = 1080
 )
 $ErrorActionPreference = "Stop"
 $direct = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
@@ -17,8 +24,8 @@ $moddev = Join-Path $direct "build\moddev"
 $case = Join-Path $Root $Label
 if (!(Test-Path (Join-Path $case "mods"))) { throw "Missing case directory $case" }
 $classpath = Join-Path $Root "clientcp"
-$arguments = @('-Xmx3G', "@$classpath", "@`"$moddev\clientRunVmArgs.txt`"", 'net.neoforged.devlaunch.Main',
-    "@`"$moddev\clientRunProgramArgs.txt`"", '--quickPlaySingleplayer', $World, '--width', '1920', '--height', '1080',
+$arguments = @("-Xmx$Heap", "@$classpath", "@`"$moddev\clientRunVmArgs.txt`"", 'net.neoforged.devlaunch.Main',
+    "@`"$moddev\clientRunProgramArgs.txt`"", '--quickPlaySingleplayer', $World, '--width', "$Width", '--height', "$Height",
     '--username', 'Dev')
 if ($CapturePhase0) { $arguments = @('-Ddirect.phase0.capture=true') + $arguments }
 if ($JvmArgs.Count -gt 0) { $arguments = $JvmArgs + $arguments }

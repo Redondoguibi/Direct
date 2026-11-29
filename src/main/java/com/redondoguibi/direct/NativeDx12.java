@@ -48,6 +48,9 @@ final class NativeDx12 {
 
     /** Skips opaque/cutout face groups that are entirely back-facing (on by default). */
     static native void setFaceCullingEnabled(boolean enabled);
+    static native void setShadowCasterCullingEnabled(boolean enabled);
+    /** {shadow draws, sections skipped by shadow-caster culling} of the last shadow pass. */
+    static native int[] shadowCasterStats();
 
     /** {visible opaque/cutout indices, submitted indices} of the last visible-section selection. */
     static native long[] faceCullingStats();
@@ -79,11 +82,23 @@ final class NativeDx12 {
     static native void setWorldOutputShared(boolean shared);
     /** Whether the last world frame drew into the world output instead of copying into the color target. */
     static native boolean worldOutputUsed();
+    /** DX12 alone: "direct", "direct (custom vertex)" or "copy (reason)" for the last world pass. */
+    static native String worldSceneStatus();
     static native void configureColorAlias(boolean enabled);
     /** Wrapped R32F depth bridge acquired for WGL registration; 0 when the bridge is unavailable. */
     static native long acquireDepthBridgeTarget();
     /** Direct bridge on/off; requires the aliased color target and a registered depth bridge. */
     static native void configureDirectBridge(boolean enabled);
+    /** For the next initializeInteropCached: false creates the renderer without D3D11On12 (DX12 alone presents). */
+    static native void setOpenGlBridge(boolean enabled);
+    /** The current renderer was created without D3D11On12 and shares nothing with OpenGL. */
+    static native boolean interopNativeOnly();
+    /** True keeps the import copy for an odd-height world pass that uses derivatives (exact pixels). */
+    static native void setExactWorldScene(boolean exact);
+    /** "direct" while the opaque terrain is drawn into the DX12 backend's scene, otherwise "composite (reason)". */
+    static native String terrainSceneStatus();
+    /** Test support: color (RGBA8, top-down) and depth (R32F) of the last frame, width*height*4 bytes each. */
+    static native boolean readInteropTargets(java.nio.ByteBuffer color, java.nio.ByteBuffer depth);
 
     static native int interopFeatureFlags();
 

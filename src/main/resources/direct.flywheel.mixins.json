@@ -1,0 +1,13 @@
+{
+  "required": false,
+  "minVersion": "0.8",
+  "package": "com.redondoguibi.direct.compat.mixin",
+  "plugin": "com.redondoguibi.direct.compat.DirectFlywheelMixinPlugin",
+  "compatibilityLevel": "JAVA_21",
+  "client": [
+    "FlywheelShaderPackMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 0
+  }
+}

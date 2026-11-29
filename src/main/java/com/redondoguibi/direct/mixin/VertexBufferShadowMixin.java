@@ -40,7 +40,9 @@ abstract class VertexBufferShadowMixin {
     private void direct$shadowDraw(CallbackInfo ci) {
         direct$mesh.glIndexCount = indexCount;
         Dx12Shadow.draw(direct$mesh);
-        if (Dx12Shadow.SKIP_GL && Dx12Shadow.presenting()) ci.cancel(); // present mode: DX12 alone renders the frame
+        // DX12-only: the OpenGL image is never shown, so its draw is skipped either way. A draw DX12 could not record is
+        // reported by Dx12Shadow (warned once per program, counted per frame) instead of disappearing silently.
+        if (Dx12Shadow.SKIP_GL && Dx12Shadow.presenting()) ci.cancel();
     }
 
     @Inject(method = "close", at = @At("HEAD"))

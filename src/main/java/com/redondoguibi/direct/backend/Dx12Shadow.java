@@ -39,13 +39,27 @@ import net.minecraft.client.renderer.texture.AbstractTexture;
  * Render thread only.
  */
 public final class Dx12Shadow {
-    public static final boolean ENABLED = Boolean.getBoolean("direct.phase1.shadow");
+    public static final boolean ENABLED = Dx12Mode.active();
     /** -Ddirect.phase1.present=true: the window shows the DX12 image through DXGI instead of OpenGL's back buffer. */
-    static final boolean PRESENT = ENABLED && Boolean.getBoolean("direct.phase1.present");
+    static final boolean PRESENT = ENABLED && (Boolean.getBoolean("direct.phase1.present") || !Boolean.getBoolean("direct.phase1.shadow"));
     /** -Ddirect.phase1.skipGl=true (with present): OpenGL draws are cancelled; only DX12 renders. */
-    public static final boolean SKIP_GL = PRESENT && Boolean.getBoolean("direct.phase1.skipGl");
+    public static final boolean SKIP_GL = PRESENT && (Boolean.getBoolean("direct.phase1.skipGl") || !Boolean.getBoolean("direct.phase1.shadow"));
     private static final int GL_TEXTURE_2D = 3553;
     private static final boolean PROFILE_UPLOADS = Boolean.getBoolean("direct.phase1.profileUploads");
+    /**
+     * DX12 alone: until something needs DX12 (a shader pack, extension pass or DX12 effect, see
+     * {@link com.redondoguibi.direct.Dx12GlInterop#needsBackend()}), OpenGL draws and presents the frame with Direct's
+     * OpenGL terrain, which is about 50% faster without shaders. The backend keeps mirroring textures, framebuffers and
+     * meshes, but records no draw, so it can take over at the next frame boundary. The switch is one way: once a DXGI
+     * swap chain has presented on the window, OpenGL's frames no longer reach it (seen on the UHD 630, even after the swap
+     * chain is released), so DX12 keeps presenting until the next start. {@code -Ddirect.dx12.glWhenIdle=false}
+     * keeps DX12 presenting from the start. So do the harness flags that test DX12 drawing ({@code -Ddirect.phase1.skipGl=true}, the
+     * menu and world probes): they only apply to the mode chosen in config/direct-backend.properties.
+     */
+    private static final boolean GL_WHEN_IDLE = SKIP_GL && !"false".equals(System.getProperty("direct.dx12.glWhenIdle"))
+            && !Boolean.getBoolean("direct.phase1.skipGl") && !Boolean.getBoolean("direct.phase1.probe");
+    /** OpenGL presents until something needs DX12 (switched once, between frames, after the buffer swap). */
+    private static boolean glPresents = GL_WHEN_IDLE;
 
     private static boolean ready, broken;
     // ---- Mirrored OpenGL state ---------------------------------------------------------------------------------
@@ -181,7 +195,7 @@ public final class Dx12Shadow {
     }
 
     public static void clear(int mask) {
-        if (!live()) return;
+        if (!live() || glPresents) return;
         if (TRACE) trace.append(String.format("clear fbo=%d mask=%x color=%.3f,%.3f,%.3f,%.3f depth=%.3f scissor=%s colorMask=%d%n",
                 drawFramebuffer, mask, clearR, clearG, clearB, clearA, clearDepth,
                 scissor ? scissorX + "," + scissorY + "," + scissorW + "x" + scissorH : "off", colorMask));
@@ -398,9 +412,28 @@ public final class Dx12Shadow {
         }
     }
 
+    /**
+     * Whether a re-sorted index buffer of {@code bytes} belongs to the mesh uploaded last. Vanilla queues a
+     * ResortTransparencyTask's buffer and a rebuild's mesh on the same upload queue; a resort that started before the
+     * rebuild can land after it, carrying the old quad count. OpenGL then reads past the index buffer unnoticed, while
+     * the native draw refuses the whole section ("index count beyond index buffer"), so its water and glass vanish.
+     */
+    static boolean resortMatches(Mesh mesh, int bytes) {
+        int width = mesh.indexType == VertexFormat.IndexType.INT ? 4 : 2;
+        return (long) mesh.indexCount * width == bytes;
+    }
+
+    private static long staleResorts;
+
     /** VertexBuffer.uploadIndexBuffer: a re-sorted index buffer for the same vertices, of the last upload's index type. */
     public static void uploadIndices(Mesh mesh, ByteBuffer indices) {
         if (!live() || indices == null) return;
+        if (!resortMatches(mesh, indices.remaining())) {
+            // Keep the current mesh's own (valid, slightly older order) indices until the next resort.
+            if (staleResorts++ == 0) Direct.LOGGER.info("Direct DX12 backend: ignored a re-sorted index buffer of a superseded mesh"
+                    + " ({} bytes for {} indices); later ones are counted silently", indices.remaining(), mesh.indexCount);
+            return;
+        }
         try {
             mesh.wide = mesh.indexType == VertexFormat.IndexType.INT;
             mesh.indexBytes = indices.remaining();
@@ -425,7 +458,7 @@ public final class Dx12Shadow {
      * @return true when recorded
      */
     public static boolean compositeTerrain(long readyValue, boolean writeDepth) {
-        if (!live()) return false;
+        if (!live() || glPresents) return false;
         try {
             if (TRACE) trace.append(String.format("terrain fbo=%d ready=%d writeDepth=%s%n", drawFramebuffer, readyValue, writeDepth));
             // OpenGL also composites the shared image unless DX12 renders alone.
@@ -443,7 +476,7 @@ public final class Dx12Shadow {
      * becomes the pack's input. The caller then runs the native pack frame and calls {@link #importScene}.
      */
     public static boolean exportScene(int fbo) {
-        if (!live()) return false;
+        if (!live() || glPresents) return false;
         try {
             if (TRACE) trace.append(String.format("export fbo=%d%n", fbo));
             boolean done = Dx12BackendNative.exportScene(fbo, true);
@@ -455,9 +488,57 @@ public final class Dx12Shadow {
         }
     }
 
+    /** Off with -Ddirect.dx12.terrainIntoScene=false: the backend composites the terrain image, as before. */
+    private static final boolean TERRAIN_INTO_SCENE = !"false".equals(System.getProperty("direct.dx12.terrainIntoScene"));
+
+    /**
+     * DX12 alone, right before a terrain frame: everything recorded so far (the sky) is submitted, and the terrain
+     * renderer may draw its opaque terrain straight into the current scene (mirrored rows), so
+     * {@link #compositeTerrain} only waits for it instead of a full-screen composite.
+     */
+    public static void offerTerrainScene() {
+        if (!TERRAIN_INTO_SCENE || !live() || !(SKIP_GL && presenting())) return;
+        try {
+            Dx12BackendNative.offerTerrainScene(drawFramebuffer);
+        } catch (RuntimeException ex) {
+            fail("offerTerrainScene", ex);
+        }
+    }
+
+    private static final boolean TRANSLUCENCY_INTO_SCENE = !"false".equals(System.getProperty("direct.dx12.translucencyIntoScene"));
+
+    /** Lets compatible translucent pack geometry blend into the existing DX12-only scene. */
+    public static boolean offerTranslucentScene(int fbo) {
+        if (!TRANSLUCENCY_INTO_SCENE || !live() || !(SKIP_GL && presenting())) return false;
+        try {
+            boolean offered = Dx12BackendNative.offerTranslucentScene(fbo);
+            if (offered) framePack++;
+            return offered;
+        } catch (RuntimeException ex) {
+            fail("offerTranslucentScene", ex);
+            return false;
+        }
+    }
+
+    /** Off with -Ddirect.dx12.worldIntoScene=false: the backend imports the last world pass with a copy, as before. */
+    private static final boolean WORLD_INTO_SCENE = !"false".equals(System.getProperty("direct.dx12.worldIntoScene"));
+
+    /**
+     * Before a DX12-only world frame: the last pass may draw straight into the scene of {@code fbo} (row-flipped
+     * variant in the terrain renderer), so {@link #importScene} has nothing to copy.
+     */
+    public static void offerWorldScene(int fbo) {
+        if (!WORLD_INTO_SCENE || !live() || !(SKIP_GL && presenting())) return;
+        try {
+            Dx12BackendNative.offerWorldScene(fbo);
+        } catch (RuntimeException ex) {
+            fail("offerWorldScene", ex);
+        }
+    }
+
     /** The pack frame {@code readyValue} replaces the color (and depth) of framebuffer {@code fbo}. */
     public static boolean importScene(int fbo, long readyValue, boolean withDepth) {
-        if (!live()) return false;
+        if (!live() || glPresents) return false;
         try {
             if (TRACE) trace.append(String.format("import fbo=%d ready=%d depth=%s%n", fbo, readyValue, withDepth));
             boolean done = Dx12BackendNative.importScene(fbo, readyValue, withDepth);
@@ -472,7 +553,7 @@ public final class Dx12Shadow {
 
     /** GlStateManager._glBlitFrameBuffer (RenderTarget.copyDepthFrom). */
     public static void blitFramebuffer(int sx0, int sy0, int sx1, int sy1, int dx0, int dy0, int dx1, int dy1, int mask) {
-        if (!live()) return;
+        if (!live() || glPresents) return;
         try {
             if (!Dx12BackendNative.blit(readFramebuffer, drawFramebuffer, new int[]{sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1}, mask))
                 unsupported.putIfAbsent("blit " + (sx1 - sx0) + "x" + (sy1 - sy0) + "->" + (dx1 - dx0) + "x" + (dy1 - dy0), "scaled or partial");
@@ -563,17 +644,23 @@ public final class Dx12Shadow {
 
     static String meshVerification() { return VERIFY_MESHES ? verified + " checked, " + mismatched + " mismatched" : "off"; }
 
-    public static void draw(Mesh mesh) {
+    /**
+     * @return true when DX12 recorded the draw, or when there was nothing to draw. False means the geometry exists only
+     * in OpenGL: in DX12-only mode it is missing from the frame (reported once per program, counted per frame).
+     */
+    public static boolean draw(Mesh mesh) {
         frameCalls++;
-        if (!live() || (mesh.vertices == null && mesh.id <= 0) || mesh.indexCount == 0 || mesh.format == null) return;
+        if (!live()) return false;
+        if (glPresents) return true; // OpenGL draws it
+        if ((mesh.vertices == null && mesh.id <= 0) || mesh.indexCount == 0 || mesh.format == null) return true;
         if (VERIFY_MESHES && mesh.id > 0 && frameIndex % 30 == 0) verify(mesh);
         Object current = program;
         String kind, name;
         if (current instanceof ShaderInstance shader) { kind = "core"; name = shader.getName(); }
         else if (current instanceof EffectInstance effect) { kind = "program"; name = ((EffectInstanceAccess) effect).direct$name(); }
-        else { skippedDraws++; if (TRACE) trace.append("skip noProgram ").append(current).append(System.lineSeparator()); return; }
+        else { missed("no shader program bound", String.valueOf(current)); if (TRACE) trace.append("skip noProgram ").append(current).append(System.lineSeparator()); return false; }
         ProgramInfo info = program(kind, name);
-        if (info == null) { skippedDraws++; if (TRACE) trace.append("skip ").append(kind).append('/').append(name).append(System.lineSeparator()); return; }
+        if (info == null) { missed(kind + "/" + name, unsupported.getOrDefault(kind + "/" + name, "no translated program")); if (TRACE) trace.append("skip ").append(kind).append('/').append(name).append(System.lineSeparator()); return false; }
         try {
             VertexFormat format = mesh.format;
             int[] layoutArray = info.layouts.get(format);
@@ -605,9 +692,27 @@ public final class Dx12Shadow {
                     mesh.indexBytes, mesh.wide, mesh.indexCount, mesh.glMode, state, cbuffer, info.cbufferBytes, textures);
             draws++;
             frameDraws++;
+            return true;
         } catch (RuntimeException ex) {
             fail("draw " + kind + "/" + name, ex);
+            missed(kind + "/" + name, "native draw failed: " + ex.getMessage());
+            return false;
         }
+    }
+
+    private static final Map<String, long[]> missedByProgram = new LinkedHashMap<>();
+    private static long frameMissed;
+
+    /** A draw DX12 could not record: counted per program, warned once (in DX12-only mode it is not on screen). */
+    private static void missed(String program, String reason) {
+        skippedDraws++;
+        frameMissed++;
+        long[] count = missedByProgram.computeIfAbsent(program, key -> {
+            if (missedByProgram.size() < 64) Direct.LOGGER.warn("Direct DX12 backend cannot draw {} ({}){}", key, reason,
+                    SKIP_GL ? "; that geometry is missing in DX12-only mode" : "");
+            return new long[1];
+        });
+        count[0]++;
     }
 
     private static String floats(int bytes) {
@@ -700,12 +805,23 @@ public final class Dx12Shadow {
     // ---- Frame -------------------------------------------------------------------------------------------------
     /** Window.updateDisplay: everything of the frame is recorded; run it so the next frame starts empty. */
     // ---- Timing (present mode): where the frame waits, logged every 600 frames ---------------------------------
-    private static long timingStart, timingPresentNanos, timingStageNanos, timingFrames;
+    private static long timingStart, timingPresentNanos, timingStageNanos, timingFrames, timingMissed;
     private static double timingBackendGpu, timingPackGpu, timingPackImportGpu;
-    private static final double[] timingCategories = new double[7], categoryScratch = new double[7];
+    /** 0-6 GPU per operation; 7 slot-fence wait, 8 inside Present (CPU); 9 GPU frame span, 10 GPU between frames. */
+    private static final double[] timingCategories = new double[11], categoryScratch = new double[11];
 
     /** Dx12GlInterop: GPU time of a pack stage (scene import inside the renderer, passes) in milliseconds. */
-    public static void packGpu(double importMs, double passesMs) { timingPackImportGpu += importMs; timingPackGpu += passesMs; }
+    public static void packGpu(double importMs, double passesMs) { timingPackImportGpu += importMs; timingPackGpu += passesMs; packSamples[0]++; }
+
+    /**
+     * Dx12GlInterop: outcome of each pack stage's GPU timer read. 0 read, 1 no completed timer yet, 2 negative,
+     * 3 stage skipped before recording, 4 stage not reached (no world frame requested), so an absent value is never
+     * shown as a zero cost.
+     */
+    public static void packSample(int outcome) { if (outcome > 0 && outcome < packSamples.length) packSamples[outcome]++; }
+    private static final long[] packSamples = new long[4];
+    private static long packStages;
+    public static void packStage() { packStages++; }
 
     /** Dx12GlInterop: CPU time spent waiting for a terrain or pack stage on the GPU. */
     public static void stageWait(long nanos) { timingStageNanos += nanos; }
@@ -716,19 +832,41 @@ public final class Dx12Shadow {
         timingPresentNanos += presentNanos;
         timingBackendGpu += Dx12BackendNative.takeGpuMs();
         Dx12BackendNative.takeCategoryMs(categoryScratch);
-        for (int i = 0; i < 7; i++) timingCategories[i] += categoryScratch[i];
+        for (int i = 0; i < timingCategories.length; i++) timingCategories[i] += categoryScratch[i];
         if (++timingFrames < 600) return;
         double frames = timingFrames, total = (now - timingStart) / 1e6 / frames;
         double present = timingPresentNanos / 1e6 / frames, stages = timingStageNanos / 1e6 / frames;
         Direct.LOGGER.info(String.format(java.util.Locale.ROOT,
                 "Direct DX12 backend timing: %.2f ms/frame (%.1f FPS), present+GPU wait %.2f ms, stage waits %.2f ms, rest of CPU %.2f ms;"
-                        + " GPU: backend lists %.2f ms, pack passes %.2f ms (+%.2f inside the renderer before them)",
+                        + " GPU: backend lists %.2f ms, pack passes %s (+%.2f inside the renderer before them)"
+                        + "; pack stages %d, timer reads %d ok, %d pending, %d invalid, %d skipped",
                 total, 1000 / total, present, stages, total - present - stages, timingBackendGpu / frames,
-                timingPackGpu / frames, timingPackImportGpu / frames));
+                packSamples[0] == 0 ? (packStages == 0 ? "n/a (no pack stage)" : "unmeasured")
+                        : String.format(java.util.Locale.ROOT, "%.2f ms per measured stage", timingPackGpu / packSamples[0]),
+                timingPackImportGpu / Math.max(1, packSamples[0]), packStages, packSamples[0], packSamples[1], packSamples[2], packSamples[3]));
+        java.util.Arrays.fill(packSamples, 0);
+        packStages = 0;
+        if (timingMissed > 0) {
+            StringBuilder top = new StringBuilder();
+            missedByProgram.entrySet().stream().filter(e -> e.getValue()[0] > 0)
+                    .sorted((a, b) -> Long.compare(b.getValue()[0], a.getValue()[0])).limit(5)
+                    .forEach(e -> top.append(' ').append(e.getKey()).append('=').append(e.getValue()[0]));
+            Direct.LOGGER.warn(String.format(java.util.Locale.ROOT, "Direct DX12 backend skipped %.1f draws/frame it cannot record:%s",
+                    timingMissed / frames, top));
+            missedByProgram.values().forEach(v -> v[0] = 0);
+        }
+        timingMissed = 0;
         Direct.LOGGER.info(String.format(java.util.Locale.ROOT,
                 "Direct DX12 backend GPU by operation (ms/frame): composite %.2f, export %.2f, import %.2f, present %.2f, copy %.2f, clear %.2f, upload %.2f",
                 timingCategories[0] / frames, timingCategories[1] / frames, timingCategories[2] / frames, timingCategories[3] / frames,
                 timingCategories[4] / frames, timingCategories[5] / frames, timingCategories[6] / frames));
+        // Where present+GPU wait goes, and how much of the GPU's frame is not inside the backend's own lists (the
+        // renderer queue's terrain and pack passes, cross-queue waits, idle time).
+        Direct.LOGGER.info(String.format(java.util.Locale.ROOT,
+                "Direct DX12 backend sync (ms/frame): CPU slot-fence wait %.2f, CPU inside Present %.2f;"
+                        + " GPU frame span %.2f (backend lists %.2f), GPU between frames %.2f",
+                timingCategories[7] / frames, timingCategories[8] / frames, timingCategories[9] / frames,
+                timingBackendGpu / frames, timingCategories[10] / frames));
         java.util.Arrays.fill(timingCategories, 0);
         if (PROFILE_UPLOADS) {
             StringBuilder uploads = new StringBuilder();
@@ -756,22 +894,32 @@ public final class Dx12Shadow {
         lastNative = nativeNow - nativeAtFrameStart;
         nativeAtFrameStart = nativeNow;
         frameCalls = frameDraws = 0;
+        timingMissed += frameMissed;
+        frameMissed = 0;
         Dx12ShadowProbe.frame();
         try {
             if (presenting()) {
                 var mc = net.minecraft.client.Minecraft.getInstance();
                 var window = mc.getWindow();
                 long presentStart = System.nanoTime();
+                if (FAIL_PRESENT_AFTER > 0 && frameIndex > FAIL_PRESENT_AFTER)
+                    throw new IllegalStateException("injected present failure (direct.phase1.failPresentAfter)");
                 int matches = Dx12BackendNative.present(org.lwjgl.glfw.GLFWNativeWin32.glfwGetWin32Window(window.getWindow()),
                         mc.getMainRenderTarget().getColorTextureId(), window.getWidth(), window.getHeight(),
                         mc.options.enableVsync().get(), Dx12ShadowProbe.verifyDesktop(), SKIP_GL);
+                presentFailures = 0;
                 timing(System.nanoTime() - presentStart);
                 if (matches >= 0) Dx12ShadowProbe.desktop(matches);
+            } else if (glPresents && !broken) {
+                // OpenGL presents: only the mirrored uploads were recorded. Submitted without waiting for the GPU.
+                Dx12BackendNative.idleFrame();
             } else {
                 Dx12BackendNative.flush();
             }
         } catch (RuntimeException ex) {
-            fail(presenting() ? "present" : "flush", ex);
+            boolean wasPresenting = presenting();
+            fail(wasPresenting ? "present" : "flush", ex);
+            if (wasPresenting && ++presentFailures >= 3) presentFallback(ex);
         }
         trace.setLength(0);
         if (DEBUG && debugLogged < 50) {
@@ -784,14 +932,70 @@ public final class Dx12Shadow {
     }
 
     private static final boolean DEBUG = Boolean.getBoolean("direct.phase1.debug");
+    /** Test only: present fails from this frame on, to exercise the fallback. */
+    private static final long FAIL_PRESENT_AFTER = Long.getLong("direct.phase1.failPresentAfter", 0L);
+    private static int presentFailures;
+
+    /**
+     * Three consecutive DXGI present failures: OpenGL presents the window again (its draws are no longer cancelled),
+     * the terrain interop restarts in the hybrid mode at the next tick, and the next launch starts in the hybrid mode.
+     */
+    private static void presentFallback(RuntimeException cause) {
+        broken = true;
+        Direct.LOGGER.error("Direct DX12-only presentation failed {} times in a row; OpenGL presents the window again and the"
+                + " next launch uses the hybrid mode (config/{}).", presentFailures, Dx12Mode.FILE_NAME, cause);
+        try {
+            // Without this the terrain renderer keeps its DX12-only shortcuts: it stops handing its images to OpenGL
+            // and its world passes skip the shared output, so the restarted hybrid shows a frozen world.
+            Dx12BackendNative.leaveBackendOnly();
+        } catch (RuntimeException | LinkageError error) {
+            Direct.LOGGER.error("Direct could not return the terrain renderer to OpenGL", error);
+        }
+        com.redondoguibi.direct.Dx12GlInterop.requestRestart();
+        if (!Boolean.getBoolean("direct.phase1.shadow")) {
+            try {
+                Dx12Mode.write(false);
+            } catch (java.io.IOException | RuntimeException exception) {
+                Direct.LOGGER.error("Could not switch {} back to the hybrid mode", Dx12Mode.FILE_NAME, exception);
+            }
+        }
+    }
     private static int debugLogged;
 
-    /** Present mode, once the backend runs; until then OpenGL keeps showing the loading screens. */
-    public static boolean presenting() { return PRESENT && ready && !broken; }
+    /**
+     * Present mode, once the backend runs; until then OpenGL keeps showing the loading screens. In DX12 alone, also
+     * false while OpenGL presents because nothing needs DX12 ({@link #glPresents()}).
+     */
+    public static boolean presenting() { return PRESENT && ready && !broken && !glPresents; }
+
+    /** DX12 can present the window (it may still leave it to OpenGL while nothing needs DX12). */
+    public static boolean canPresent() { return PRESENT && ready && !broken; }
+
+    /** DX12 alone, nothing needs DX12: OpenGL draws and presents, the backend only mirrors resources. */
+    public static boolean glPresents() { return glPresents && ENABLED; }
+
+    /**
+     * Window.updateDisplay TAIL, after the buffer swap: from the next frame on, DX12 presents if something needs it. It
+     * keeps presenting for the rest of the session (see {@link #GL_WHEN_IDLE}).
+     */
+    public static void afterDisplay() {
+        if (!glPresents || !ready || broken) return;
+        boolean needed;
+        try {
+            needed = com.redondoguibi.direct.Dx12GlInterop.needsBackend();
+        } catch (RuntimeException notReady) {
+            needed = false;
+        }
+        if (!needed) return;
+        glPresents = false;
+        Direct.LOGGER.info("Direct DX12 only: DX12 presents from the next frame on (a shader pack, extension pass or DX12 effect uses it)");
+    }
+
 
     static long meshBytes() { return ready ? Dx12BackendNative.meshBytes() : 0; }
 
-    static void readback(int texture, ByteBuffer out) {
+    /** The DX12 image of OpenGL texture {@code texture}, RGBA8 in OpenGL's bottom-up row order. */
+    public static void readback(int texture, ByteBuffer out) {
         Dx12BackendNative.readback(texture, out);
     }
 

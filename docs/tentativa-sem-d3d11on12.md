@@ -1,5 +1,7 @@
 # Tentativa de substituir D3D11On12 — 2026-11-04
 
+Atualização (24/11/2026): no modo só DX12, o D3D11On12 foi removido. Ver [so-dx12-sem-d3d11on12.md](so-dx12-sem-d3d11on12.md). Esta página continua valendo para o modo híbrido.
+
 Resultado: foi implementado e compilado um protótipo que executa a transferência sem chamar D3D11On12, mas a alternativa funcional ficou mais lenta no teste isolado. Não foi instalada no modpack. O código de produção foi restaurado ao estado anterior à experiência, preservando as mudanças anteriores da 1.5.3.
 
 ## Rotas investigadas

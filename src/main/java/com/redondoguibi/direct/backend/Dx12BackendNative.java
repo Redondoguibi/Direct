@@ -9,8 +9,25 @@ final class Dx12BackendNative {
     /** @param debug enable the D3D12 debug layer; validation messages are appended to pipeline errors */
     static native void create(boolean debug, boolean profileUploads);
     static native void destroy();
+    /** The terrain renderer serves OpenGL again (after a DX12-only presentation failure). */
+    static native void leaveBackendOnly();
+    /** Before a world frame: the scene color of framebuffer may receive the last world pass without an import copy. */
+    static native boolean offerWorldScene(int framebuffer);
+    /** DX12 alone, right before a terrain frame: submits the sky and lets the terrain draw straight into the scene. */
+    static native boolean offerTerrainScene(int framebuffer);
+    /** Submits preceding scene draws and allows compatible translucent terrain to draw into the framebuffer. */
+    static native boolean offerTranslucentScene(int framebuffer);
+    /** Terrain frames drawn straight into the scene (no composite) since the backend started. */
+    static native long terrainIntoScene();
+    /** World frames whose last pass drew straight into the backend's scene. */
+    static native long directSceneImports();
     /** Executes everything recorded so far and waits for the GPU. */
     static native void flush();
+    /**
+     * End of a frame OpenGL presents (DX12 alone, nothing needs DX12): submits the mirrored uploads without waiting and
+     * moves to the next frame slot, as a pipelined present does.
+     */
+    static native void idleFrame();
     static native long draws();
     /** GPU milliseconds of the backend's own command lists completed since the last call. */
     static native double takeGpuMs();

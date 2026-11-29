@@ -115,7 +115,20 @@ public final class Dx12GlInterop {
     private static int fallbackSections;
     private static int fallbackLayerMask;
     private static boolean translucentCovered;
-    private static final java.util.Set<com.mojang.blaze3d.vertex.VertexBuffer> ownedBuffers=java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+    /**
+     * RenderSectionMixin: the base layers DX12 draws for a section (1 solid, 2 cutout mipped, 4 cutout), valid while its
+     * stamp equals {@link #ownershipStamp}. Replaces a set of the sections' VertexBuffers, filled with up to three
+     * {@code RenderSection.getBuffer} map lookups per visible section and queried again per section and layer by
+     * vanilla's traversal: about 0.6 ms of CPU per frame in DX12 alone without a pack (docs/opengl-quando-dx12-ocioso.md).
+     */
+    public interface OwnedSection {
+        int direct$ownedStamp();
+        int direct$ownedLayers();
+        void direct$own(int stamp, int layers);
+    }
+    /** Sections stamped with this value are drawn by DX12 this frame; a new value disowns all of them at once. */
+    private static int ownershipStamp = 1;
+    private static void disownSections() { if (++ownershipStamp == 0) ownershipStamp = 1; }
     private static boolean reportedTranslucentBudget;
     private static boolean replacementFrame;
     private static int depthTexture;
@@ -137,6 +150,14 @@ public final class Dx12GlInterop {
     private static boolean reportedUnsupported;
     private static boolean reportedHook;
     private static boolean wglInteropAvailable;
+    /**
+     * The renderer was created for DX12 alone: no D3D11On12 device, no WGL objects, no OpenGL composite program. The
+     * backend reads its D3D12 images directly. If DX12 alone stops presenting, the renderer restarts with the bridge.
+     * {@code -Ddirect.dx12.keepD3D11On12=true} keeps the bridge in DX12 alone, for comparisons.
+     */
+    private static boolean nativeOnly;
+    private static final boolean KEEP_D3D11_ON_12 = Boolean.getBoolean("direct.dx12.keepD3D11On12");
+    private static boolean bridgeRestartLogged;
     private static float[] passUniformScratch = new float[0];
     private static long configuredPassRevision = -1L;
     private static List<DirectRenderPass> configuredPasses = List.of();
@@ -243,6 +264,7 @@ public final class Dx12GlInterop {
     /** Complete-world post processing; all effect calculations run in native HLSL. */
     public static boolean renderWorld(String[] sources,float[] uniforms){
         RenderSystem.assertOnRenderThread();
+        worldRequestedNanos=System.nanoTime();
         try{
             boolean rendered=renderWorldFrame(sources,uniforms);
             if(rendered)worldRanThisFrame=true;
@@ -278,6 +300,7 @@ public final class Dx12GlInterop {
             }
             // DX12 backend alone: the passes read the backend's scene; nothing goes through OpenGL.
             if(backendOnly())return backendWorld(target.frameBufferId,uniforms);
+            if(nativeOnly)return false; // restarting with the OpenGL bridge
             var objects=stack.pointers(interopObject,depthInteropObject);
             boolean profile = RendererMetrics.recording;
             long start = profile ? System.nanoTime() : 0;
@@ -323,7 +346,7 @@ public final class Dx12GlInterop {
             }
             worldFailure="";
             // Shadow mode: the same passes again on the DX12 backend's own scene, for the comparison.
-            if(com.redondoguibi.direct.backend.Dx12Shadow.ENABLED)backendWorld(target.frameBufferId,uniforms);
+            if(com.redondoguibi.direct.backend.Dx12Shadow.ENABLED&&!com.redondoguibi.direct.backend.Dx12Shadow.glPresents())backendWorld(target.frameBufferId,uniforms);
             return true;
         }catch(IllegalArgumentException exception){worldFailure=exception.getMessage();rejectedWorldSources=sources.clone();Direct.LOGGER.error("Rejected world shader",exception);return false;}
         catch(RuntimeException|UnsatisfiedLinkError exception){worldFailure=exception.getMessage();rendererFailed("world post",exception);return false;}
@@ -373,6 +396,7 @@ public final class Dx12GlInterop {
             if(readiness!=NativeDx12.FRAME_RENDERED_CPU_SYNC)throw new IllegalStateException("Translucent preflight failed");
             // DX12 backend alone: the translucent terrain is drawn over the backend's scene; nothing goes through OpenGL.
             if(backendOnly())return backendTranslucent(target.frameBufferId);
+            if(nativeOnly)return false; // restarting with the OpenGL bridge
             long captureStart=System.nanoTime();
             var objects=stack.pointers(interopObject,depthInteropObject);
             lockSceneForCapture(objects);
@@ -409,7 +433,7 @@ public final class Dx12GlInterop {
             queueCpuGlSync(value);
             if(RendererMetrics.recording){RendererMetrics.translucentPresentNanos+=System.nanoTime()-presentStart;RendererMetrics.translucentFrames++;}
             // Shadow mode: the same translucent terrain again over the DX12 backend's own scene, for the comparison.
-            if(com.redondoguibi.direct.backend.Dx12Shadow.ENABLED)backendTranslucent(target.frameBufferId);
+            if(com.redondoguibi.direct.backend.Dx12Shadow.ENABLED&&!com.redondoguibi.direct.backend.Dx12Shadow.glPresents())backendTranslucent(target.frameBufferId);
             return true;
         }catch(RuntimeException|UnsatisfiedLinkError ex){
             rendererFailed("translucency", ex);
@@ -423,21 +447,45 @@ public final class Dx12GlInterop {
     // scene (importScene). The stage is still awaited on the CPU, like the OpenGL path, so the frame slots stay free.
 
     /** -Ddirect.phase1.skipGl with present: the DX12 backend alone renders and shows the frame. */
+    private static String terrainSceneStatus = "";
+
+    /** DX12 alone presents and the renderer shares nothing with OpenGL. */
+    private static boolean nativeGlFree() { return nativeOnly && backendOnly(); }
+
     private static boolean backendOnly() {
         return com.redondoguibi.direct.backend.Dx12Shadow.SKIP_GL && com.redondoguibi.direct.backend.Dx12Shadow.presenting();
     }
 
+    /** DX12 alone can present, even while it leaves the window to OpenGL because nothing needs it. */
+    private static boolean dx12CanPresentAlone() {
+        return com.redondoguibi.direct.backend.Dx12Shadow.SKIP_GL && com.redondoguibi.direct.backend.Dx12Shadow.canPresent();
+    }
+
+    /**
+     * DX12 alone with the native-only renderer: OpenGL draws nothing and owes no consumption signal, so the stage only
+     * submits the pending texture uploads (glFlush) instead of blocking the render thread on them (glFinish).
+     * {@code -Ddirect.dx12.stageGlFinish=true} restores the wait.
+     */
+    private static final boolean STAGE_GL_FINISH = Boolean.getBoolean("direct.dx12.stageGlFinish");
+
     private static void finishSceneForBackend() {
         // Even in DX12-only mode GLFW's context still receives vanilla texture uploads.
-        // Drain them before switching queues so the driver doesn't accumulate GL work.
         releaseHeldSceneLock();
+        if (nativeOnly && backendOnly() && pendingGlSync == 0 && !STAGE_GL_FINISH) {
+            GL11.glFlush();
+            return;
+        }
+        // Shadow mode: OpenGL's pending consumption signal goes first, so the timeline never moves backwards.
         finishGlWork();
     }
+
+    private static boolean translucentIntoScene;
 
     private static boolean backendTranslucent(int framebuffer) {
         if (NativeDx12.translucentFrameStatus() != NativeDx12.FRAME_RENDERED_CPU_SYNC) return false;
         finishSceneForBackend();
-        if (!com.redondoguibi.direct.backend.Dx12Shadow.exportScene(framebuffer)) return false;
+        boolean intoScene = com.redondoguibi.direct.backend.Dx12Shadow.offerTranslucentScene(framebuffer);
+        if (!intoScene && !com.redondoguibi.direct.backend.Dx12Shadow.exportScene(framebuffer)) return false;
         int result = NativeDx12.renderTranslucentInterop(MATRIX, cameraX, cameraY, cameraZ, frameIndex);
         if (result == NativeDx12.FRAME_SKIPPED_BUSY || result == NativeDx12.FRAME_SKIPPED_BUDGET) return false;
         if (result != NativeDx12.FRAME_RENDERED_CPU_SYNC) throw new IllegalStateException("Translucent submission failed");
@@ -448,13 +496,24 @@ public final class Dx12GlInterop {
         com.redondoguibi.direct.backend.Dx12Shadow.stageWait(System.nanoTime() - waitStart);
         boolean imported = com.redondoguibi.direct.backend.Dx12Shadow.importScene(framebuffer, value, true);
         consumedByBackend(value);
+        if (imported && intoScene != translucentIntoScene) {
+            translucentIntoScene = intoScene;
+            Direct.LOGGER.info("Direct DX12 translucent terrain: {}", intoScene ? "direct into scene" : "scene transfers");
+        }
         return imported;
     }
 
+    private static String worldSceneStatus = "";
+
     private static boolean backendWorld(int framebuffer, float[] uniforms) {
-        if ((!backendOnly() && !lastSubmittedFrameReady("world post")) || !NativeDx12.isWorldFrameReady()) return false;
+        com.redondoguibi.direct.backend.Dx12Shadow.packStage();
+        if ((!backendOnly() && !lastSubmittedFrameReady("world post")) || !NativeDx12.isWorldFrameReady()) {
+            com.redondoguibi.direct.backend.Dx12Shadow.packSample(3);
+            return false;
+        }
         finishSceneForBackend();
         if (!com.redondoguibi.direct.backend.Dx12Shadow.exportScene(framebuffer)) return false;
+        com.redondoguibi.direct.backend.Dx12Shadow.offerWorldScene(framebuffer);
         // The backend imports the last pass's own target (also in shadow mode, where renderWorldInterop would draw into
         // the world output OpenGL presents).
         int result = NativeDx12.renderWorldForBackend(uniforms, frameIndex);
@@ -466,10 +525,17 @@ public final class Dx12GlInterop {
         com.redondoguibi.direct.backend.Dx12Shadow.stageWait(System.nanoTime() - waitStart);
         if (RendererMetrics.recording) {
             double[] gpu = NativeDx12.worldFrameMetrics();
-            if (gpu != null && gpu[0] >= 0 && gpu[1] >= 0) com.redondoguibi.direct.backend.Dx12Shadow.packGpu(gpu[0], gpu[1]);
+            if (gpu == null) com.redondoguibi.direct.backend.Dx12Shadow.packSample(1);
+            else if (gpu[0] < 0 || gpu[1] < 0) com.redondoguibi.direct.backend.Dx12Shadow.packSample(2);
+            else com.redondoguibi.direct.backend.Dx12Shadow.packGpu(gpu[0], gpu[1]);
         }
         boolean imported = com.redondoguibi.direct.backend.Dx12Shadow.importScene(framebuffer, value, false);
         consumedByBackend(value);
+        String status = NativeDx12.worldSceneStatus();
+        if (status != null && !status.isEmpty() && !status.equals(worldSceneStatus)) {
+            worldSceneStatus = status;
+            Direct.LOGGER.info("Direct DX12 last world pass: {}", status);
+        }
         if (imported) worldFailure = "";
         return imported;
     }
@@ -486,7 +552,7 @@ public final class Dx12GlInterop {
         currentVisibleSections=sections;
         // Stage only. Ownership is evaluated once, after native uploads, for this frame.
         lastFrameSucceeded=false;
-        ownedBuffers.clear();
+        disownSections();
     }
 
     private static void submitVisibleSections() {
@@ -504,7 +570,7 @@ public final class Dx12GlInterop {
 
     private static void selectUploadedSections() {
         var sections=currentVisibleSections;
-        visibleCount=0;visibleTranslucentCount=0;fallbackSections=fallbackLayerMask=0;translucentCovered=true;ownedBuffers.clear();
+        visibleCount=0;visibleTranslucentCount=0;fallbackSections=fallbackLayerMask=0;translucentCovered=true;disownSections();
         if(!ClientConfig.ENABLE_DX12.get())return;
         fallbackCount=0;
         if(visibleKeys.length<sections.size()){
@@ -521,7 +587,11 @@ public final class Dx12GlInterop {
         for(int i=0;i<sections.size();i++){
             var section=sections.get(i);
             var compiled=section.getCompiled();
-            int mask=(!compiled.isEmpty(RenderType.solid())?1:0)
+            // Most visible sections are air; four layer-set lookups per section cost ~7% of the render thread.
+            if(compiled.hasNoRenderableLayers())continue;
+            int mask=compiled instanceof com.redondoguibi.direct.optimization.GlTerrainHolders.Compiled cached
+                    ?cached.direct$glLayerMask()
+                    :(!compiled.isEmpty(RenderType.solid())?1:0)
                     |(!compiled.isEmpty(RenderType.cutoutMipped())?2:0)
                     |(!compiled.isEmpty(RenderType.cutout())?4:0)
                     |(!compiled.isEmpty(RenderType.translucent())?8:0);
@@ -546,10 +616,7 @@ public final class Dx12GlInterop {
             }
             // Compact in place, preserving vanilla order (including coplanar tie order).
             visibleKeys[visibleCount++]=visibleKeys[i];
-            var section=sections.get(visibleSectionIndices[i]);
-            if((mask&1)!=0)ownedBuffers.add(section.getBuffer(RenderType.solid()));
-            if((mask&2)!=0)ownedBuffers.add(section.getBuffer(RenderType.cutoutMipped()));
-            if((mask&4)!=0)ownedBuffers.add(section.getBuffer(RenderType.cutout()));
+            ((OwnedSection)sections.get(visibleSectionIndices[i])).direct$own(ownershipStamp,mask&7);
         }
     }
 
@@ -590,19 +657,56 @@ public final class Dx12GlInterop {
             net.neoforged.neoforge.client.event.RenderLevelStageEvent.Stage.AFTER_WEATHER,
             net.neoforged.neoforge.client.event.RenderLevelStageEvent.Stage.AFTER_LEVEL);
 
+    private static long worldRequestedNanos;
+    private static boolean idle;
+
+    /**
+     * Whether anything uses the DX12 terrain: a shader pack's terrain programs or world passes, an extension pass,
+     * terrain or material effects, DX12 translucency, the DX12-only backend, or the option to keep it without shaders.
+     */
+    private static boolean terrainConsumer() {
+        return backendOnly() || terrainUsed();
+    }
+
+    /**
+     * DX12 alone: whether DX12 has to present, because something reads the DX12 terrain or the backend's scene. Without
+     * DX12 terrain (disabled or failed) no pack stage can run, so OpenGL presents. Checked once per frame by
+     * {@code Dx12Shadow.afterDisplay}.
+     */
+    public static boolean needsBackend() {
+        if (!ClientConfig.ENABLE_DX12.get() || disabled) return false;
+        return terrainUsed();
+    }
+
+    private static boolean terrainUsed() {
+        // The diagnostic overlay mode exists to draw DX12 terrain over vanilla, pack or not.
+        if (ClientConfig.DX12_WITHOUT_SHADERS.get() || ClientConfig.DX12_TRANSLUCENCY.get()
+                || !ClientConfig.REPLACE_VANILLA_TERRAIN.get()) return true;
+        if (!requestedPackGeometry.isEmpty() || !DirectRenderApi.snapshot().isEmpty()) return true;
+        if (worldRequestedNanos != 0 && System.nanoTime() - worldRequestedNanos < 1_000_000_000L) return true;
+        var settings = DirectRenderApi.terrainSettings();
+        return !settings.geometry().equals(com.redondoguibi.direct.api.DirectTerrainEffects.NONE)
+                || !settings.materials().equals(com.redondoguibi.direct.api.DirectMaterialEffects.NONE);
+    }
+
+    /** True while DX12 terrain replacement is enabled, running and used this frame (OpenGL draws the world otherwise). */
+    public static boolean drawsTerrain() {
+        return ClientConfig.ENABLE_DX12.get() && initialized && !disabled && !idle;
+    }
+
     /** Only while the DX12 backend runs: vanilla keeps the driver's own submission behavior. */
     static void flushAfterStage() {
-        if (!initialized || disabled || !ClientConfig.ENABLE_DX12.get() || !ClientConfig.FLUSH_OPENGL_STAGES.get()) return;
+        if (!initialized || disabled || idle || !ClientConfig.ENABLE_DX12.get() || !ClientConfig.FLUSH_OPENGL_STAGES.get()) return;
         GL11.glFlush();
     }
 
-    /** Frozen ownership for this frame; never suppress a buffer before successful composition. */
-    public static boolean shouldSkipVanillaBuffer(com.mojang.blaze3d.vertex.VertexBuffer buffer){
-        return lastFrameSucceeded&&replacementFrame&&ownedBuffers.contains(buffer);
-    }
-
+    /** Frozen ownership for this frame; never suppress a section before successful composition. */
     public static boolean shouldSkipVanillaSection(SectionRenderDispatcher.RenderSection section, RenderType layer) {
-        return lastFrameSucceeded && replacementFrame && ownedBuffers.contains(section.getBuffer(layer));
+        if (!lastFrameSucceeded || !replacementFrame) return false;
+        var owned = (OwnedSection) section;
+        if (owned.direct$ownedStamp() != ownershipStamp) return false;
+        int bit = layer == RenderType.solid() ? 1 : layer == RenderType.cutoutMipped() ? 2 : layer == RenderType.cutout() ? 4 : 0;
+        return (owned.direct$ownedLayers() & bit) != 0;
     }
 
     /** Current-frame composition: never cancels vanilla until BOTH color and depth were imported. */
@@ -703,7 +807,18 @@ public final class Dx12GlInterop {
                 DirectStatusOverlay.setStatus("waiting_gl");
                 return;
             }
-            if (!wglInteropAvailable) {
+            // While OpenGL presents only because nothing needs DX12 yet, the renderer keeps no bridge: it is idle, and
+            // DX12 takes over with the same renderer as soon as something uses it.
+            if (initialized && nativeOnly && !dx12CanPresentAlone()) {
+                // DX12 alone gave up presenting: OpenGL needs the images again, which this renderer cannot share.
+                if (!bridgeRestartLogged) Direct.LOGGER.info("Direct restarts the terrain renderer with the OpenGL bridge (DX12 alone stopped presenting).");
+                bridgeRestartLogged = true;
+                requestRestart();
+                DirectStatusOverlay.setStatus("initializing");
+                return;
+            }
+            boolean wantsNativeOnly = initialized ? nativeOnly : dx12CanPresentAlone() && !KEEP_D3D11_ON_12;
+            if (!wglInteropAvailable && !wantsNativeOnly) {
                 WGLCapabilities capabilities = GL.getCapabilitiesWGL();
                 if (capabilities == null || !capabilities.WGL_NV_DX_interop2) {
                     if (!reportedUnsupported) {
@@ -780,6 +895,17 @@ public final class Dx12GlInterop {
             if (!nativeOnly && !lastSubmittedFrameReady("terrain resource updates")) return;
             configurePackGeometry();
             TerrainMeshStore.uploadPending();
+            // Nothing reads the DX12 terrain this frame: OpenGL draws the world. Meshes keep being captured and
+            // uploaded, so a pack turned on later is drawn in DX12 from its first frame; the per-section selection
+            // (four layer lookups per visible section) is skipped until then.
+            idle = !terrainConsumer();
+            if (idle) {
+                visibleCount = 0;
+                fallbackSections = fallbackLayerMask = 0;
+                replacementFrame = false;
+                DirectStatusOverlay.setStatus("idle");
+                return;
+            }
             selectUploadedSections();
             adoptFallbackSections();
             if(RendererMetrics.recording){RendererMetrics.ownershipFrames++;RendererMetrics.ownedSectionSamples+=visibleCount;RendererMetrics.fallbackSectionSamples+=fallbackSections;if(visibleCount>0&&(fallbackLayerMask&7)!=0)RendererMetrics.mixedFrames++;}
@@ -858,6 +984,7 @@ public final class Dx12GlInterop {
             }
             NativeDx12.setProfilingEnabled(ClientConfig.PROFILE_RENDERER.get());
             NativeDx12.setFaceCullingEnabled(ClientConfig.FACE_CULLING.get());
+            NativeDx12.setShadowCasterCullingEnabled(ClientConfig.SHADOW_CASTER_CULLING.get());
             TerrainBufferPacker.nativePacking = ClientConfig.NATIVE_VERTEX_PACKING.get();
             var terrainSettings=DirectRenderApi.terrainSettings();
             var effects=terrainSettings.geometry();
@@ -871,11 +998,27 @@ public final class Dx12GlInterop {
             geometryScratch[7]=0;geometryScratch[8]=(minecraft.level.getGameTime()%240000)/20f;geometryScratch[9]=minecraft.level.getRainLevel(0);
             NativeDx12.setTerrainEffects(geometryScratch);
             boolean useGpuSync = gpuSemaphoreInterop && ClientConfig.USE_GPU_SEMAPHORE_SYNC.get();
+            // DX12 alone: the terrain may draw straight into the backend's scene (no full-screen composite). Right
+            // before the frame, so a skipped or refused frame never reuses the offer.
+            if (nativeOnly && nativeGlFree() && replacementFrame && passes.isEmpty())
+                com.redondoguibi.direct.backend.Dx12Shadow.offerTerrainScene();
             long submittedAt = System.nanoTime();
             int renderResult = NativeDx12.renderInterop(MATRIX, cameraX, cameraY, cameraZ,
                     renderDistance, frameIndex,
                     elapsedSeconds, passUniformScratch, useGpuSync, ClientConfig.USE_EXECUTE_INDIRECT.get());
             RendererMetrics.submitNanos += System.nanoTime() - submittedAt;
+            if (nativeOnly) {
+                String sceneStatus = NativeDx12.terrainSceneStatus();
+                if (sceneStatus != null && !sceneStatus.isEmpty() && !sceneStatus.equals(terrainSceneStatus)) {
+                    terrainSceneStatus = sceneStatus;
+                    Direct.LOGGER.info("Direct DX12 terrain: {}", sceneStatus.equals("direct")
+                            ? "drawn straight into the backend's scene (no composite)" : sceneStatus);
+                }
+            }
+            if (RendererMetrics.recording) {
+                int[] shadow = NativeDx12.shadowCasterStats();
+                if (shadow != null && shadow.length == 2) { RendererMetrics.shadowDraws += shadow[0]; RendererMetrics.shadowCulled += shadow[1]; }
+            }
             if (renderResult == NativeDx12.FRAME_SKIPPED_BUSY) {
                 DirectStatusOverlay.setStatus("waiting_gpu");
                 return;
@@ -981,7 +1124,7 @@ public final class Dx12GlInterop {
         configuredPassRevision = -1L;
         configuredPasses = List.of();
         lastFrameSucceeded = false;
-        ownedBuffers.clear();
+        disownSections();
         currentVisibleSections=List.of();
         if (pendingGlSync != 0 || glDoneSemaphore != 0 || interopObject != 0) finishGlWork();
         if (glDoneSemaphore != 0) {
@@ -1012,6 +1155,10 @@ public final class Dx12GlInterop {
             NativeDx12.shutdownInterop();
             initialized = false;
         }
+        nativeOnly = false;
+        directBridge = false;
+        bridgeRestartLogged = false;
+        terrainSceneStatus = "";
         DirectRenderApi.updateCapabilities(DirectRenderCapabilities.unavailable());
         width = 0;
         height = 0;
@@ -1096,6 +1243,11 @@ public final class Dx12GlInterop {
         // DX12 backend (-Ddirect.phase1.shadow): the same composite, recorded in DX12 from the shared device.
         boolean backendComposite = com.redondoguibi.direct.backend.Dx12Shadow.ENABLED
                 && com.redondoguibi.direct.backend.Dx12Shadow.compositeTerrain(readyValue, replacementFrame && shouldCompositeBeforeVanilla());
+        if (nativeOnly && !backendComposite) {
+            // Nothing can show this image without the backend: vanilla keeps the layers this frame.
+            NativeDx12.signalInteropFence(readyValue);
+            return;
+        }
         if (backendComposite && com.redondoguibi.direct.backend.Dx12Shadow.SKIP_GL
                 && com.redondoguibi.direct.backend.Dx12Shadow.presenting()) {
             // DX12 alone renders: no WGL lock and no OpenGL draw. The backend executes its composite at the end of
@@ -1153,10 +1305,27 @@ public final class Dx12GlInterop {
         submittedVisibleCount = -1;
         long initStarted = System.nanoTime();
         NativeLibrary.load();
-        long[] handles = NativeDx12.initializeInteropCached(frameWidth, frameHeight,
-                ClientConfig.PARALLEL_SECTION_RECORDING.get(), ClientConfig.UPLOAD_RING_BUFFER_MIB.get(),
-                ClientConfig.TERRAIN_ARENA_PAGE_MIB.get(), ClientConfig.MAX_TERRAIN_ARENA_MIB.get(),
-                cacheDirectory());
+        boolean withoutBridge = dx12CanPresentAlone() && !KEEP_D3D11_ON_12;
+        NativeDx12.setOpenGlBridge(!withoutBridge);
+        NativeDx12.setExactWorldScene(Boolean.getBoolean("direct.dx12.exactWorldScene"));
+        long[] handles;
+        try {
+            handles = NativeDx12.initializeInteropCached(frameWidth, frameHeight,
+                    ClientConfig.PARALLEL_SECTION_RECORDING.get(), ClientConfig.UPLOAD_RING_BUFFER_MIB.get(),
+                    ClientConfig.TERRAIN_ARENA_PAGE_MIB.get(), ClientConfig.MAX_TERRAIN_ARENA_MIB.get(),
+                    cacheDirectory());
+        } finally {
+            NativeDx12.setOpenGlBridge(true);
+        }
+        if (withoutBridge) {
+            if (handles == null || !NativeDx12.interopNativeOnly()) throw new IllegalStateException("DX12 did not create the native-only terrain renderer.");
+            initialized = true;
+            nativeOnly = true;
+            directBridge = true;
+            finishInitialize(frameWidth, frameHeight, initStarted, false);
+            Direct.LOGGER.info("DX12 terrain renderer runs without D3D11On12 or WGL sharing (DX12 alone presents).");
+            return;
+        }
         if (handles == null || handles.length != 5 || handles[0] == 0 || handles[1] == 0 || handles[4] == 0) {
             throw new IllegalStateException("DX12 did not expose its D3D11 device and shared texture.");
         }
@@ -1169,19 +1338,25 @@ public final class Dx12GlInterop {
         if (ClientConfig.USE_GPU_SEMAPHORE_SYNC.get()) {
             initializeGpuSemaphore(handles[3]);
         }
+        finishInitialize(frameWidth, frameHeight, initStarted, true);
+    }
+
+    private static void finishInitialize(int frameWidth, int frameHeight, long initStarted, boolean openGl) {
         String adapterName = NativeDx12.interopAdapterName();
         int featureFlags = NativeDx12.interopFeatureFlags();
         DirectRenderApi.updateCapabilities(new DirectRenderCapabilities("Direct3D 12",
                 adapterName == null || adapterName.isBlank() ? "unknown" : adapterName,
                 (featureFlags & 1) != 0, true, true, (featureFlags & 2) != 0, (featureFlags & 4) != 0,
-                (featureFlags & 8) != 0, gpuSemaphoreInterop, true, true));
+                (featureFlags & 8) != 0, gpuSemaphoreInterop, openGl, true));
         DirectStatusOverlay.setStatus("initializing");
-        program = createProgram();
-        sourceTextureUniform = GL20.glGetUniformLocation(program, "sourceTexture");
-        sourceDepthUniform = GL20.glGetUniformLocation(program, "sourceDepth");
-        writeDepthUniform = GL20.glGetUniformLocation(program, "writeTerrainDepth");
+        if (openGl) {
+            program = createProgram();
+            sourceTextureUniform = GL20.glGetUniformLocation(program, "sourceTexture");
+            sourceDepthUniform = GL20.glGetUniformLocation(program, "sourceDepth");
+            writeDepthUniform = GL20.glGetUniformLocation(program, "writeTerrainDepth");
+            vertexArray = GL30.glGenVertexArrays();
+        }
         lightmapUploaded = false;
-        vertexArray = GL30.glGenVertexArrays();
         width = frameWidth;
         height = frameHeight;
         frameIndex = 0;
@@ -1237,6 +1412,12 @@ public final class Dx12GlInterop {
         finishGlWork();
         unregisterTexture();
         long[] sharedTexture = NativeDx12.resizeInterop(frameWidth, frameHeight);
+        if (nativeOnly) {
+            if (sharedTexture == null) throw new IllegalStateException("DX12 terrain resize failed.");
+            width = frameWidth;
+            height = frameHeight;
+            return;
+        }
         if (sharedTexture == null || sharedTexture.length != 2 || sharedTexture[0] == 0 || sharedTexture[1] == 0) {
             throw new IllegalStateException("DX12/OpenGL interop resize did not return a shared texture.");
         }

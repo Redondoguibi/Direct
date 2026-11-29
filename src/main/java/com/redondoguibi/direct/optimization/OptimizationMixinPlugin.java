@@ -40,8 +40,11 @@ public final class OptimizationMixinPlugin implements IMixinConfigPlugin {
             configDirectory = Path.of("config");
         }
         var mods = FMLLoader.getLoadingModList();
+        // In DX12-only mode Flywheel runs its "off" backend (FlywheelShaderPackMixin): it draws nothing itself and
+        // Create goes through Minecraft's renderer, so features that only conflict with Flywheel's own draws apply.
+        boolean flywheelOff = com.redondoguibi.direct.backend.Dx12Mode.active();
         OptimizationSettings resolved = OptimizationSettings.load(configDirectory,
-                id -> mods != null && mods.getModFileById(id) != null);
+                id -> mods != null && mods.getModFileById(id) != null && !(flywheelOff && id.equals("flywheel")));
         settings = resolved;
         for (OptimizationSettings.Feature feature : OptimizationSettings.Feature.values()) {
             var decision = resolved.decision(feature);

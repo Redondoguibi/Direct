@@ -19,6 +19,9 @@ public final class DirectScreen extends Screen {
     private DirectSettings draft;
     private int page;
     private Component error = Component.empty();
+    /** The next-start backend choice (config/direct-backend.properties); written by Save. */
+    private boolean dx12Only = com.redondoguibi.direct.backend.Dx12Mode.requestedInFile();
+    private final boolean dx12OnlyOriginal = dx12Only;
     private int left;
     private int panelWidth;
 
@@ -69,6 +72,13 @@ public final class DirectScreen extends Screen {
                 visuals.setTooltip(Tooltip.create(text("finish_first")));
             }
             button(text("help"), right, 174, half, () -> minecraft.setScreen(new DirectDiagnosticsScreen(this, true)));
+            var conflict = com.redondoguibi.direct.backend.Dx12Mode.decision().conflict();
+            var backend = button(text("backend", text("backend." + (dx12Only ? 1 : 0))), left, 198, panelWidth, () -> {
+                dx12Only = !dx12Only;
+                if (dx12Only) { draft.set(ClientConfig.ENABLE_DX12, true); draft.set(ClientConfig.REPLACE_VANILLA_TERRAIN, true); }
+                rebuildWidgets();
+            });
+            backend.setTooltip(Tooltip.create(conflict == null ? text("backend.help") : text("backend.conflict", conflict)));
         } else if (page == 1) {
             number(ClientConfig.MAX_MESH_UPLOADS_PER_FRAME, 1, 512, left, 78, half);
             number(ClientConfig.MAX_MESH_UPLOAD_MIB_PER_FRAME, 1, 512, right, 78, half);
@@ -93,6 +103,8 @@ public final class DirectScreen extends Screen {
             number(ClientConfig.MAX_SECTION_ADOPTIONS_PER_FRAME, 1, 512, right, 150, half);
             var distance = number(ClientConfig.TERRAIN_RENDER_DISTANCE_PERCENT, 25, 100, left, 174, half);
             toggle(ClientConfig.FLUSH_OPENGL_STAGES, right, 174, half);
+            toggle(ClientConfig.DX12_WITHOUT_SHADERS, left, 198, half);
+            toggle(ClientConfig.SHADOW_CASTER_CULLING, right, 198, half);
             distance.active = !draft.get(ClientConfig.REPLACE_VANILLA_TERRAIN);
         }
         button(text("save"), left, height - 26, half, this::save);
@@ -144,6 +156,10 @@ public final class DirectScreen extends Screen {
     private void save() {
         try {
             if (draft.get(ClientConfig.ENABLE_DX12) && draft.get(ClientConfig.REPLACE_VANILLA_TERRAIN)) draft.set(ClientConfig.TERRAIN_RENDER_DISTANCE_PERCENT, 100);
+            if (dx12Only != dx12OnlyOriginal) {
+                try { com.redondoguibi.direct.backend.Dx12Mode.write(dx12Only); }
+                catch (java.io.IOException io) { throw new IllegalStateException(io); }
+            }
             if (draft.save()) Dx12GlInterop.requestRestart();
             minecraft.setScreen(parent);
         } catch (RuntimeException exception) {
@@ -161,7 +177,8 @@ public final class DirectScreen extends Screen {
         var reason = DirectEnvironment.unavailableReason();
         Component state = reason == null ? DirectStatusOverlay.message() : reason;
         g.drawCenteredString(font, font.plainSubstrByWidth(state.getString(), panelWidth), width / 2, 57, reason == null ? 0xB8DEC6 : 0xFFC48A);
-        Component hint = !error.getString().isEmpty() ? error : text(draft.changed() ? "pending" : "hint");
+        Component hint = !error.getString().isEmpty() ? error : dx12Only != dx12OnlyOriginal ? text("backend.restart")
+                : text(draft.changed() ? "pending" : "hint");
         g.drawCenteredString(font, font.plainSubstrByWidth(hint.getString(), panelWidth), width / 2, height - 39, 0xB7C4D7);
     }
 }

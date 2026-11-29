@@ -19,7 +19,10 @@
     "ShaderInstanceShadowMixin",
     "EffectInstanceShadowMixin",
     "WindowShadowMixin",
-    "RenderSystemShadowMixin"
+    "RenderSystemShadowMixin",
+    "ProfilerGpuProfileMixin",
+    "WindowGpuProfileMixin",
+    "WindowCaptureMixin"
   ],
   "injectors": {
     "defaultRequire": 1

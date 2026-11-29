@@ -16,7 +16,7 @@ final class DirectSettings {
             ClientConfig.TERRAIN_RENDER_DISTANCE_PERCENT, ClientConfig.USE_GPU_SEMAPHORE_SYNC, ClientConfig.FLUSH_OPENGL_STAGES,
             ClientConfig.ANIMATED_ATLAS_REFRESH_MILLIS, ClientConfig.CPU_ATLAS_ANIMATION, ClientConfig.BC7_ENCODER_THREADS,
             ClientConfig.PARALLEL_SECTION_RECORDING, ClientConfig.USE_EXECUTE_INDIRECT, ClientConfig.FACE_CULLING, ClientConfig.NATIVE_VERTEX_PACKING,
-            ClientConfig.DX12_TRANSLUCENCY, ClientConfig.UPLOAD_RING_BUFFER_MIB,
+            ClientConfig.DX12_TRANSLUCENCY, ClientConfig.DX12_WITHOUT_SHADERS, ClientConfig.SHADOW_CASTER_CULLING, ClientConfig.UPLOAD_RING_BUFFER_MIB,
             ClientConfig.TERRAIN_ARENA_PAGE_MIB, ClientConfig.MAX_TERRAIN_ARENA_MIB,
             ClientConfig.MAX_PENDING_MESH_MIB);
     private final Map<ConfigValue<?>, Object> draft = new LinkedHashMap<>();

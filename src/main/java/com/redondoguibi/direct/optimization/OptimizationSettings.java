@@ -46,25 +46,73 @@ public final class OptimizationSettings {
                 "FerriteCore cacheMultipartPredicates / multipartDeduplication",
                 "Multipart block models (fences, walls, panes, redstone) are shared across identical states.",
                 List.of("ferritecore", "modernfix"),
-                "SelectorMixin", "MultiPartBuilderMixin", "MultiPartBakedModelMixin", "ModelBakeryMixin");
+                "SelectorMixin", "MultiPartBuilderMixin", "MultiPartBakedModelMixin", "ModelBakeryMixin"),
+        ENTITY_SECTION_CULLING("sodium.entity_culling", "Sodium SodiumWorldRenderer.isEntityVisible",
+                "Entities whose box touches no visible chunk section (behind terrain, in caves) are not rendered.",
+                List.of("sodium", "embeddium", "rubidium"),
+                "LevelRendererEntityCullingMixin", "RenderSectionVisibilityMixin", "ViewAreaAccessor"),
+        SOLID_NEIGHBOUR_FACES("sodium.solid_neighbour_faces", "Sodium BlockOcclusionCache",
+                "Chunk meshing hides faces against solid full cubes without the occlusion cache lookup and allocation.",
+                List.of("moreculling"), "BlockFaceCullingMixin"),
+        FLAT_GUI_ITEMS("modernfix.flat_gui_items", "ModernFix perf.faster_item_rendering",
+                "Flat items in inventories skip their edge quads, which are invisible when viewed head-on.",
+                List.of("modernfix"),
+                "ItemRendererFlatGuiMixin", "SimpleBakedModelGuiQuadsMixin", "GameRendererLevelScopeMixin"),
+        MODEL_PART_LOOKUPS("embeddium.model_part_lookups", "Embeddium features.render.entity.remove_streams",
+                "Animated mob models look up bones and reset parts without building streams every frame.",
+                List.of("embeddium"), List.of("entity_model_features"), "HierarchicalModelMixin", "ModelPartMixin"),
+        ANIMATE_VISIBLE_TEXTURES("sodium.animate_visible_textures", "Sodium features.textures.animations.tracking",
+                "Animated block textures (water, lava, fire, portals) upload frames only while something on screen uses them.",
+                List.of("sodium", "embeddium", "rubidium"), List.of("flywheel"),
+                "SpriteContentsAnimationMixin", "AnimatedTextureAccessor", "FrameInfoAccessor", "SpriteTickerMixin",
+                "TextureAtlasAnimationMixin", "LevelRendererSectionsAccessor", "SectionCompilerAnimationMixin",
+                "BufferUploaderAnimationMixin", "GameRendererAnimationFrameMixin",
+                "RenderSectionVisibilityMixin", "ViewAreaAccessor"),
+        GRAPH_ANGLE_CULLING("sodium.angle_occlusion", "Sodium OcclusionCuller.getAngleVisibilityMask",
+                "The chunk visibility search drops straight paths through sections that no line of sight can follow.",
+                List.of("sodium", "embeddium", "rubidium"), "SectionOcclusionGraphAngleMixin"),
+        AMBIENT_PARTICLE_BIOMES("direct.ambient_particle_biomes", "Direct (biome palette check before the lookup)",
+                "The random ambient-particle ticks around the player skip the biome lookup where no nearby chunk section"
+                        + " can hold a biome with ambient particles (most of the Overworld).",
+                List.of(), "ClientLevelAmbientParticleMixin", "LevelChunkSectionAmbientMixin"),
+        SKY_FOG_BIOMES("badoptimizations.sky_color_cache", "BadOptimizations sky colour cache (exact variant)",
+                "Sky and fog colour reuse the biome of each of their 216 sampled cells until a client chunk changes.",
+                List.of("badoptimizations"), "BiomeManagerSkyColorMixin", "ClientChunkStorageBiomeEpochMixin",
+                "LevelChunkBiomeEpochMixin", "ClientLevelBiomeEpochMixin"),
+        BIOME_TINT_SAMPLES("sodium.biome_blend_samples", "Sodium BiomeColorCache (sampling part)",
+                "Biome colour blending during chunk meshing reuses the biome of each sampled position (25 per block at"
+                        + " blend radius 2) until a client chunk changes; the blend is unchanged.",
+                List.of("sodium", "embeddium", "rubidium"), "ClientLevelBlockTintMixin", "ClientChunkStorageBiomeEpochMixin",
+                "LevelChunkBiomeEpochMixin", "ClientLevelBiomeEpochMixin"),
+        GL_TERRAIN("direct.gl_terrain", "Sodium chunk renderer (compact vertices, block-face culling, multi-draw)",
+                "While the DX12 terrain is off, solid and cutout blocks are drawn from compact vertices in one buffer:"
+                        + " groups of quads facing away from the camera are never submitted, and each layer is one"
+                        + " indirect multi-draw instead of one draw per chunk section. Needs OpenGL 4.3; stays off when"
+                        + " a resource pack replaces the terrain shaders.",
+                List.of("sodium", "embeddium", "rubidium"), "LevelRendererGlTerrainMixin",
+                "SectionCompilerGlTerrainMixin", "VertexBufferGlTerrainMixin", "MeshDataGlTerrainMixin",
+                "CompiledSectionGlTerrainMixin", "RenderSectionGlTerrainMixin");
 
         public final String key;
         public final String inspiration;
         public final String description;
         public final List<String> providedBy;
+        /** Mods that rewrite the same structures in an incompatible way. */
+        public final List<String> conflictsWith;
         public final List<String> mixins;
 
         Feature(String key, String inspiration, String description, List<String> providedBy, String... mixins) {
+            this(key, inspiration, description, providedBy, List.of(), mixins);
+        }
+
+        Feature(String key, String inspiration, String description, List<String> providedBy,
+                List<String> conflictsWith, String... mixins) {
             this.key = key;
             this.inspiration = inspiration;
             this.description = description;
             this.providedBy = providedBy;
+            this.conflictsWith = conflictsWith;
             this.mixins = List.of(mixins);
-        }
-
-        static Feature forMixin(String simpleName) {
-            for (Feature feature : values()) if (feature.mixins.contains(simpleName)) return feature;
-            return null;
         }
     }
 
@@ -91,8 +139,14 @@ public final class OptimizationSettings {
                 decisions.put(feature, new Decision(false, "disabled in " + FILE_NAME));
             } else {
                 String provider = feature.providedBy.stream().filter(modLoaded).findFirst().orElse(null);
-                decisions.put(feature, provider == null ? new Decision(true, null)
-                        : new Decision(false, "already provided by installed mod '" + provider + "'"));
+                String conflict = feature.conflictsWith.stream().filter(modLoaded).findFirst().orElse(null);
+                if (provider != null) {
+                    decisions.put(feature, new Decision(false, "already provided by installed mod '" + provider + "'"));
+                } else if (conflict != null) {
+                    decisions.put(feature, new Decision(false, "incompatible with installed mod '" + conflict + "'"));
+                } else {
+                    decisions.put(feature, new Decision(true, null));
+                }
             }
         }
         return new OptimizationSettings(decisions, master);
@@ -133,9 +187,12 @@ public final class OptimizationSettings {
     public Decision decision(Feature feature) { return decisions.get(feature); }
     public boolean enabled(Feature feature) { return decisions.get(feature).enabled(); }
 
-    /** Mixin class simple name → whether it may apply. Unknown mixins are never applied. */
+    /**
+     * Mixin class simple name → whether it may apply: some enabled feature lists it (shared helpers,
+     * such as the section visibility stamp, belong to several). Unknown mixins are never applied.
+     */
     public boolean allowsMixin(String simpleName) {
-        Feature feature = Feature.forMixin(simpleName);
-        return feature != null && enabled(feature);
+        for (Feature feature : Feature.values()) if (feature.mixins.contains(simpleName) && enabled(feature)) return true;
+        return false;
     }
 }

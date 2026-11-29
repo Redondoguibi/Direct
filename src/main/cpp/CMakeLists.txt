@@ -18,7 +18,9 @@ target_compile_definitions(direct_renderer PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_include_directories(direct_renderer PRIVATE
     "${JAVA_HOME}/include"
     "${JAVA_HOME}/include/win32")
-target_link_libraries(direct_renderer PRIVATE d3d11 d3d12 dxgi d3dcompiler dwmapi)
+target_link_libraries(direct_renderer PRIVATE d3d11 d3d12 dxgi d3dcompiler dwmapi delayimp)
+# Only the hybrid mode calls into d3d11.dll (D3D11On12CreateDevice): DX12 alone never loads it.
+target_link_options(direct_renderer PRIVATE "/DELAYLOAD:d3d11.dll")
 set_target_properties(direct_renderer PROPERTIES
     PREFIX ""
     OUTPUT_NAME "direct_renderer"
@@ -33,3 +35,9 @@ if(BUILD_TESTING)
     target_link_libraries(direct_native_smoke PRIVATE d3d12 dxgi d3dcompiler)
     add_test(NAME direct_native_smoke COMMAND direct_native_smoke)
 endif()
+
+# Brute-force check of the shadow-caster culling (header only, no device): built with the renderer, run with
+# build/native/direct/Release/direct_shadow_culling_test.exe.
+add_executable(direct_shadow_culling_test shadow_culling_test.cpp)
+target_compile_features(direct_shadow_culling_test PRIVATE cxx_std_17)
+target_compile_definitions(direct_shadow_culling_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)

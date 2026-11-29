@@ -1,3 +1,4 @@
+#include "shadow_culling.h"
 #include <jni.h>
 #include <windows.h>
 #include <d3d11.h>
@@ -20,6 +21,7 @@
 #include <future>
 #include <limits>
 #include <map>
+#include <regex>
 #include <iterator>
 #include <mutex>
 #include <string>
@@ -40,7 +42,15 @@ constexpr DWORD kFenceWaitTimeoutMs = 5000;
 constexpr UINT kVertexStride = 20;
 constexpr UINT kLayerCount = 4;
 constexpr UINT kFramesInFlight = 3;
+// World-pass GPU timers have their own ring: a frame can submit several stages (terrain, translucency, world), so
+// indexing them by frame slot made the world timer of a pack with translucency land on the same slot every frame and
+// be reset before it was read (Solaris always showed 0.00 ms).
+constexpr UINT kWorldTimers = 6;
 bool g_backendOnly = false; // directTerrainBackendOnly
+// Java sets this before creating a renderer. False (DX12 alone presents the frame): no D3D11On12 device, no wrapped
+// resources and no WGL sharing; the backend reads the renderer's D3D12 images directly.
+bool g_openGlBridgeRequested = true;
+bool g_exactWorldScene = false; // NativeDx12.setExactWorldScene
 constexpr UINT kAtlasSlots = 64;
 constexpr UINT kDrawConstantCount = 5;
 constexpr UINT kMaxExtensionPasses = 8;
@@ -84,7 +94,13 @@ cbuffer DrawConstants : register(b1) { float3 sectionOffset; float alphaCutoff; 
 Texture2D atlasTextures[ATLAS_SLOTS] : register(t0);
 SamplerState atlasSampler : register(s0);
 SamplerState lightSampler : register(s1);
-cbuffer GeometryConstants : register(b2) { float4x4 shadowVP; float4 strengths; float4 sunTime; float4 geometryParams; float4x4 inverseVP; float4x4 worldVP; float4 cameraPhase; float4 materials; float4 PackOptions[8]; };
+cbuffer GeometryConstants : register(b2) {
+    float4x4 shadowVP; float4 strengths; float4 sunTime; float4 geometryParams;
+    float4x4 inverseVP; float4x4 worldVP; float4 cameraPhase; float4 materials; float4 PackOptions[8];
+#ifdef DIRECT_TRANSLUCENCY_INTO_SCENE
+    float directTranslucentSceneHeight;
+#endif
+};
 Texture2D SceneColor : register(t64);
 Texture2D<float> SceneDepth : register(t65);
 Texture2D<float> ShadowMap : register(t66);
@@ -136,10 +152,16 @@ VertexOutput vsMain(VertexInput input) {
     // address the same texels without a vertical flip.
     output.uv = input.uv;
 #ifdef DIRECT_PACK
-    return packVertex(input, output);
-#else
-    return output;
+    output = packVertex(input, output);
 #endif
+    // The DX12-only backend keeps OpenGL's bottom-up rows.
+#ifdef DIRECT_TRANSLUCENCY_INTO_SCENE
+    output.position.y = -output.position.y;
+#else
+    // For opaque/cutout terrain, fogParams.w is otherwise always 0 (Java leaves it unused).
+    if (fogParams.w > 0.5) output.position.y = -output.position.y;
+#endif
+    return output;
 }
 #if DIRECT_GEOMETRY
 float3 materialColor(VertexOutput input,float3 color,float3 albedo,float sunVisibility){
@@ -213,6 +235,9 @@ void shadowMain(VertexOutput input) {
 #if DIRECT_GEOMETRY
 float3 worldFromDepth(float2 uv,float d){float4 p=mul(inverseVP,float4(uv*float2(2,-2)+float2(-1,1),d,1));return p.xyz/max(abs(p.w),.00001)*sign(p.w);}
 float4 psTranslucent(VertexOutput input):SV_Target0 {
+#ifdef DIRECT_TRANSLUCENCY_INTO_SCENE
+    input.position.y = directTranslucentSceneHeight - input.position.y;
+#endif
     float4 base=atlasTextures[atlasIndex].Sample(atlasSampler,input.uv)*input.color*colorModulator;
 #ifndef DIRECT_PACK
     clip(base.a-.001);
@@ -321,6 +346,9 @@ struct TerrainSection {
     // in the vertex shader, so their groups are only culled while that animation is disabled.
     bool windAnimated[kCulledLayers];
     bool waveAnimated[kCulledLayers];
+    // Section-local range of every vertex position (blocks), for shadow-caster culling.
+    float boundsMin[3];
+    float boundsMax[3];
     ArenaPage* page;
     UINT64 allocationOffset;
     UINT64 allocationSize;
@@ -585,10 +613,6 @@ struct WorldGraph {
     UINT64 backendColorFence = 0;
 };
 
-struct Plane {
-    float a, b, c, d, length;
-};
-
 enum class PassRole { ClearOnly, Opaque, Cutout };
 
 // Thread persistente que grava uma command list enquanto a thread de render grava outra.
@@ -608,6 +632,8 @@ struct InteropRenderer {
     UINT height;
     // An isolated D3D12-only replay never creates a D3D11On12 device or shares a surface.
     bool phase0Replay;
+    // DX12 alone: created without D3D11On12 or any OpenGL sharing (g_openGlBridgeRequested was false).
+    bool nativeOnly;
     ID3D12PipelineState* phase0Gui;
     ID3D12QueryHeap* phase0Queries;
     ID3D12Resource* phase0Times;
@@ -662,6 +688,18 @@ struct InteropRenderer {
     bool worldOutputShared; // registered with WGL by Java
     bool worldOutputUsed;   // the last world frame drew into worldOutput
     bool directBridge;
+    // DX12 alone: the backend offers its scene color (bottom-up rows) before a world frame, and the last pass may draw
+    // straight into it through a row-flipped variant (buildFlippedWorldPass), instead of the backend importing the
+    // pass output with a full-screen copy. offeredScene is valid for the next world frame only.
+    ID3D12Resource* offeredScene;
+    D3D12_RESOURCE_STATES offeredSceneState;
+    ID3D12DescriptorHeap* sceneRtvHeap;
+    ID3D12PipelineState* flippedWorldPass;
+    UINT flippedWidth, flippedHeight;
+    bool flippedTried;
+    bool lastWorldWroteScene;
+    UINT64 sceneWrittenFence;
+    std::string flippedStatus;
 
     ID3D12GraphicsCommandList* bridgeBeginList;
     ID3D12GraphicsCommandList* bridgeEndList;
@@ -679,6 +717,8 @@ struct InteropRenderer {
     UINT visibleCutoutDraws;
     // Value-initialized false: culling is on unless Java disables it (Compatibility profile).
     bool faceCullingDisabled;
+    bool shadowCullingDisabled;
+    UINT shadowCulledCount; // sections in range skipped by shadow-caster culling, last shadow pass
     UINT64 visibleCulledLayerIndices;   // all opaque/cutout indices of the visible sections
     UINT64 submittedCulledLayerIndices; // of those, the ones actually submitted
     std::unordered_set<jlong> shadowKeys;
@@ -706,8 +746,21 @@ struct InteropRenderer {
     bool packChangesVertices;
     float packOptions[kPackOptionCount];
     bool packSceneInputs, packShadows;
+    // Full and lean geometry shaders may have different shadow-map bindings.
+    bool packReadsShadow[2][3];
     ID3D12PipelineState* fastOpaquePipeline;
     ID3D12PipelineState* fastCutoutPipeline;
+    // Mirrored-winding variants for terrain drawn into the backend's scene (nativeOnly): [0] opaque, [1] cutout,
+    // [2] fast opaque, [3] fast cutout; packFlipped[variant][entry] for the pack programs (full, lean x opaque, cutout).
+    ID3D12PipelineState* flippedPipelines[4];
+    ID3D12PipelineState* packFlipped[2][2];
+    ID3D12PipelineState* packFlippedTranslucent[2]; // full, lean
+    // Offered by the backend for this frame (directOfferTerrainScene) and used while recording it.
+    bool intoScene;
+    ID3D12DescriptorHeap* sceneTargetRtv;
+    ID3D12DescriptorHeap* sceneTargetDsv;
+    UINT64 sceneTerrainFence; // frame value whose opaque terrain was drawn into the backend's scene
+    UINT64 sceneTranslucentFence;
     bool terrainEffectsActive;
     std::vector<ExtensionPass> extensionPasses;
     std::vector<ExtensionPass> worldPasses;
@@ -731,8 +784,9 @@ struct InteropRenderer {
     // World post: {before scene import, passes start, passes end} per frame slot.
     ID3D12QueryHeap* worldTimestampHeap;
     ID3D12Resource* worldTimestampReadback;
-    bool worldTimestampValid[kFramesInFlight];
-    UINT64 worldTimestampFence[kFramesInFlight];
+    bool worldTimestampValid[kWorldTimers];
+    UINT64 worldTimestampFence[kWorldTimers];
+    UINT worldTimerNext;
     float geometrySettings[10];
     float geometryConstants[kGeometryConstantCount];
     float materialSettings[4];
@@ -788,6 +842,7 @@ bool recordTerrainList(InteropRenderer* renderer, ID3D12CommandAllocator* alloca
         ID3D12GraphicsCommandList* list, PassRole role);
 void releaseGraphBuffers(InteropRenderer* r);
 void releaseGraph(InteropRenderer* r);
+void resetFlippedWorldPass(InteropRenderer* r);
 bool allocateGraphBuffers(InteropRenderer* r, std::string& error);
 
 InteropRenderer* g_interopRenderer;
@@ -817,8 +872,11 @@ void closeHandle(HANDLE& handle) {
     }
 }
 
+// Nothing reads this renderer's images through OpenGL: no D3D11On12 device exists, or DX12 alone presents.
+inline bool backendOwnsImages(const InteropRenderer* r) { return r->nativeOnly || g_backendOnly; }
+
 void releaseColorInterop(InteropRenderer* r){
-    if(r->colorAcquired){
+    if(r->colorAcquired&&r->d3d11On12){
         ID3D11Resource* color=r->wrappedColor;r->d3d11On12->ReleaseWrappedResources(&color,1);
         r->d3d11Context->Flush();r->colorAcquired=false;
     }
@@ -1173,7 +1231,7 @@ bool currentFrameSlotReady(InteropRenderer* renderer, JNIEnv* env, bool* ready) 
     }
     const UINT64 required = renderer->slots[renderer->slotIndex].fenceValue;
     *ready = required <= completed;
-    if (!*ready && g_backendOnly) {
+    if (!*ready && backendOwnsImages(renderer)) {
         // World and translucent passes consume slots too. Wait only for the
         // allocator being reused so that a busy GPU cannot drop a pack stage.
         if (!waitFence(renderer, renderer->fence, required)) {
@@ -1296,13 +1354,13 @@ bool createExtensionResources(InteropRenderer* renderer, JNIEnv* env, bool force
 
 void releaseSizeResources(InteropRenderer* renderer) {
     releaseColorInterop(renderer);
-    if (renderer->depthBridgeAcquired) {
+    if (renderer->depthBridgeAcquired && renderer->d3d11On12) {
         renderer->d3d11On12->ReleaseWrappedResources(&renderer->wrappedDepthBridge, 1);
         renderer->depthBridgeAcquired = false;
     }
     release(renderer->wrappedDepthBridge);
     release(renderer->depthBridge);
-    if (renderer->worldOutputAcquired) {
+    if (renderer->worldOutputAcquired && renderer->d3d11On12) {
         renderer->d3d11On12->ReleaseWrappedResources(&renderer->wrappedWorldOutput, 1);
         renderer->worldOutputAcquired = false;
     }
@@ -1400,8 +1458,24 @@ bool wrapInteropTargets(InteropRenderer* renderer, const D3D12_HEAP_PROPERTIES& 
     return true;
 }
 
+// DX12 alone: the R32F scene-depth bridge the backend writes for the pack passes, as a plain D3D12 image (no wrap,
+// no WGL registration). Selected at once: there is no copied-depth path without D3D11.
+bool createNativeDepthBridge(InteropRenderer* renderer, const D3D12_HEAP_PROPERTIES& heap,
+        const D3D12_RESOURCE_DESC& texture, JNIEnv* env) {
+    D3D12_RESOURCE_DESC bridge = texture;
+    bridge.Format = DXGI_FORMAT_R32_FLOAT;
+    if (FAILED(renderer->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bridge,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&renderer->depthBridge)))) {
+        throwJava(env, "Direct could not create the native depth bridge.");
+        return false;
+    }
+    renderer->colorAlias = true;
+    renderer->directBridge = true;
+    return true;
+}
+
 bool createSizeResources(InteropRenderer* renderer, JNIEnv* env) {
-    if (!renderer->phase0Replay && !createInteropTextures(renderer, env)) return false;
+    if (!renderer->phase0Replay && !renderer->nativeOnly && !createInteropTextures(renderer, env)) return false;
     D3D12_HEAP_PROPERTIES heap = {};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_DESC texture = {};
@@ -1443,7 +1517,9 @@ bool createSizeResources(InteropRenderer* renderer, JNIEnv* env) {
         return false;
     }
 
-    if (!renderer->phase0Replay && !wrapInteropTargets(renderer, heap, texture, env)) return false;
+    if (renderer->nativeOnly) {
+        if (!createNativeDepthBridge(renderer, heap, texture, env)) return false;
+    } else if (!renderer->phase0Replay && !wrapInteropTargets(renderer, heap, texture, env)) return false;
     if (!createExtensionResources(renderer, env)) return false;
     std::string graphError;
     if (!allocateGraphBuffers(renderer, graphError)) {
@@ -1543,6 +1619,8 @@ void destroyInteropRenderer(InteropRenderer* renderer) {
     renderer->extensionPasses.clear();
     for(auto& pass:renderer->worldPasses)release(pass.pipeline);
     renderer->worldPasses.clear();
+    resetFlippedWorldPass(renderer);
+    release(renderer->sceneRtvHeap);
     releaseGraph(renderer);
     release(renderer->extensionRootSignature);
     release(renderer->terrainCommandSignature);
@@ -1552,6 +1630,10 @@ void destroyInteropRenderer(InteropRenderer* renderer) {
     release(renderer->standardVertexCode);
     release(renderer->opaquePipeline);
     release(renderer->fastOpaquePipeline);release(renderer->fastCutoutPipeline);
+    for (auto*& pipeline : renderer->flippedPipelines) release(pipeline);
+    for (auto& variant : renderer->packFlipped) for (auto*& pipeline : variant) release(pipeline);
+    for (auto*& pipeline : renderer->packFlippedTranslucent) release(pipeline);
+    release(renderer->sceneTargetRtv);release(renderer->sceneTargetDsv);
     release(renderer->shadowPipeline);release(renderer->translucentPipeline);release(renderer->shadowList);release(renderer->translucentList);release(renderer->bridgeBeginList);release(renderer->bridgeEndList);release(renderer->graphList);
     release(renderer->rootSignature);
     release(renderer->pipelineLibrary);
@@ -1914,6 +1996,27 @@ ID3DBlob* comparableVertexCode(ID3DBlob* shader) {
     return stripped;
 }
 
+bool readsTerrainShadow(ID3DBlob* shader) {
+    constexpr UINT shadowRegister = 66;
+    ID3D12ShaderReflection* reflection = nullptr;
+    if (FAILED(D3DReflect(shader->GetBufferPointer(), shader->GetBufferSize(), IID_PPV_ARGS(&reflection)))) return true;
+    D3D12_SHADER_DESC description{};
+    bool reads = FAILED(reflection->GetDesc(&description));
+    for (UINT i = 0; i < description.BoundResources && !reads; ++i) {
+        D3D12_SHADER_INPUT_BIND_DESC binding{};
+        if (FAILED(reflection->GetResourceBindingDesc(i, &binding))) {
+            reads = true;
+            break;
+        }
+        const bool srv = binding.Type == D3D_SIT_TEXTURE || binding.Type == D3D_SIT_TBUFFER
+                || binding.Type == D3D_SIT_STRUCTURED || binding.Type == D3D_SIT_BYTEADDRESS;
+        reads = srv && binding.Space == 0 && binding.BindPoint <= shadowRegister
+                && (binding.BindCount == 0 || shadowRegister - binding.BindPoint < binding.BindCount);
+    }
+    release(reflection);
+    return reads;
+}
+
 bool createTerrainPipelines(InteropRenderer* renderer, JNIEnv* env) {
     if (!createRootSignature(renderer)) {
         throwJava(env, "DX12 terrain root signature creation failed.");
@@ -1932,31 +2035,44 @@ bool createTerrainPipelines(InteropRenderer* renderer, JNIEnv* env) {
     auto description = terrainPipelineDescription(renderer);
     description.VS = {vertexBytecode->GetBufferPointer(), vertexBytecode->GetBufferSize()};
     description.PS = {opaqueBytecode->GetBufferPointer(), opaqueBytecode->GetBufferSize()};
-    HRESULT result = createCachedPipeline(renderer, L"direct.terrain.opaque.v6", description,
+    HRESULT result = createCachedPipeline(renderer, L"direct.terrain.opaque.v7", description,
             &renderer->opaquePipeline);
     if (SUCCEEDED(result)) {
         description.PS = {cutoutBytecode->GetBufferPointer(), cutoutBytecode->GetBufferSize()};
-        result = createCachedPipeline(renderer, L"direct.terrain.cutout.v6", description,
+        result = createCachedPipeline(renderer, L"direct.terrain.cutout.v7", description,
                 &renderer->cutoutPipeline);
     }
     if(SUCCEEDED(result)){
         ID3DBlob* pixel=shaders[kPsShadow];
         auto shadow=description;shadow.NumRenderTargets=0;shadow.RTVFormats[0]=DXGI_FORMAT_UNKNOWN;shadow.PS={pixel->GetBufferPointer(),pixel->GetBufferSize()};
         shadow.RasterizerState.CullMode=D3D12_CULL_MODE_NONE;
-        result=createCachedPipeline(renderer,L"direct.shadow.v1",shadow,&renderer->shadowPipeline);
+        result=createCachedPipeline(renderer,L"direct.shadow.v2",shadow,&renderer->shadowPipeline);
         if(SUCCEEDED(result)){
             pixel=shaders[kPsTranslucent];
             auto transparent=description;transparent.PS={pixel->GetBufferPointer(),pixel->GetBufferSize()};transparent.DepthStencilState.DepthWriteMask=D3D12_DEPTH_WRITE_MASK_ALL;
             configureTranslucentState(transparent);
-            result=createCachedPipeline(renderer,L"direct.translucent.v1",transparent,&renderer->translucentPipeline);
+            result=createCachedPipeline(renderer,L"direct.translucent.v2",transparent,&renderer->translucentPipeline);
         }
     }
     if(SUCCEEDED(result)){
         ID3DBlob* fastVertex=shaders[kVsFast];ID3DBlob* fastOpaque=shaders[kPsFastOpaque];ID3DBlob* fastCutout=shaders[kPsFastCutout];
         auto fast=description;fast.InputLayout.NumElements=3;fast.VS={fastVertex->GetBufferPointer(),fastVertex->GetBufferSize()};
         fast.PS={fastOpaque->GetBufferPointer(),fastOpaque->GetBufferSize()};
-        result=createCachedPipeline(renderer,L"direct.terrain.opaque.fast.v1",fast,&renderer->fastOpaquePipeline);
-        if(SUCCEEDED(result)){fast.PS={fastCutout->GetBufferPointer(),fastCutout->GetBufferSize()};result=createCachedPipeline(renderer,L"direct.terrain.cutout.fast.v1",fast,&renderer->fastCutoutPipeline);}
+        result=createCachedPipeline(renderer,L"direct.terrain.opaque.fast.v2",fast,&renderer->fastOpaquePipeline);
+        if(SUCCEEDED(result)){fast.PS={fastCutout->GetBufferPointer(),fastCutout->GetBufferSize()};result=createCachedPipeline(renderer,L"direct.terrain.cutout.fast.v2",fast,&renderer->fastCutoutPipeline);}
+        if(SUCCEEDED(result)&&renderer->nativeOnly){
+            // Optional: without them the backend composites the terrain image as before.
+            auto flipped=description;flipped.RasterizerState.FrontCounterClockwise=FALSE;
+            flipped.PS={opaqueBytecode->GetBufferPointer(),opaqueBytecode->GetBufferSize()};
+            createCachedPipeline(renderer,L"direct.terrain.opaque.flip.v1",flipped,&renderer->flippedPipelines[0]);
+            flipped.PS={cutoutBytecode->GetBufferPointer(),cutoutBytecode->GetBufferSize()};
+            createCachedPipeline(renderer,L"direct.terrain.cutout.flip.v1",flipped,&renderer->flippedPipelines[1]);
+            auto fastFlipped=fast;fastFlipped.RasterizerState.FrontCounterClockwise=FALSE;
+            fastFlipped.PS={fastOpaque->GetBufferPointer(),fastOpaque->GetBufferSize()};
+            createCachedPipeline(renderer,L"direct.terrain.opaque.fast.flip.v1",fastFlipped,&renderer->flippedPipelines[2]);
+            fastFlipped.PS={fastCutout->GetBufferPointer(),fastCutout->GetBufferSize()};
+            createCachedPipeline(renderer,L"direct.terrain.cutout.fast.flip.v1",fastFlipped,&renderer->flippedPipelines[3]);
+        }
     }
     if (FAILED(result)) {
         throwJava(env, "DX12 terrain pipeline state creation failed.");
@@ -1966,18 +2082,35 @@ bool createTerrainPipelines(InteropRenderer* renderer, JNIEnv* env) {
     return true;
 }
 
+bool hasShaderDirective(const std::string& source, const std::string& marker) {
+    for (auto pos = source.find(marker); pos != std::string::npos; pos = source.find(marker, pos + marker.size())) {
+        const auto end = pos + marker.size();
+        if ((pos == 0 || source[pos - 1] == '\n')
+                && (end == source.size() || source[end] == '\n' || source.compare(end, 2, "\r\n") == 0)) return true;
+    }
+    return false;
+}
+
 bool compilePackGeometry(InteropRenderer* renderer, const std::string& hooks, std::string& failure) {
     constexpr const char* entries[] = {"psMain", "psMain", "psTranslucent", "shadowMain"};
     constexpr UINT kEntries = ARRAYSIZE(entries);
     // [variant][entry]: variant 0 is the complete program, variant 1 the lean one.
     ID3D12PipelineState* candidates[2][kEntries] = {};
+    ID3D12PipelineState* flippedCandidates[2][2] = {};
+    ID3D12PipelineState* flippedTranslucentCandidates[2] = {};
+    bool readsShadow[2][3] = {};
     bool changesVertices = false;
     if (!hooks.empty()) {
         const std::string source = std::string(kTerrainShader) + "\n#line 1 \"pack-geometry.hlsl\"\n" + hooks;
         struct Compiled { ID3DBlob* code = nullptr; std::string error; };
-        auto compile = [&source, renderer](const char* entry, const char* target, bool cutout, bool lean) {
+        // The marker opts the pack into mirrored rasterization of its translucent pass. Its hooks must
+        // preserve results if screen-space Y derivatives change sign and must not sample scene snapshots.
+        const bool directTranslucency = renderer->nativeOnly
+                && hasShaderDirective(hooks, "// direct:translucency-into-scene");
+        auto compile = [&source, renderer](const char* entry, const char* target, bool cutout, bool lean, bool mirrored) {
+            const char* variantMacro = cutout ? "DIRECT_CUTOUT" : mirrored ? "DIRECT_TRANSLUCENCY_INTO_SCENE" : nullptr;
             const D3D_SHADER_MACRO macros[] = {{"ATLAS_SLOTS", "64"}, {"DIRECT_GEOMETRY", "1"}, {"DIRECT_PACK", "1"},
-                {lean ? "DIRECT_LEAN" : "DIRECT_FULL", "1"}, {cutout ? "DIRECT_CUTOUT" : nullptr, cutout ? "1" : nullptr},
+                {lean ? "DIRECT_LEAN" : "DIRECT_FULL", "1"}, {variantMacro, variantMacro ? "1" : nullptr},
                 {nullptr, nullptr}};
             Compiled result;
             ID3DBlob* errors = nullptr;
@@ -1990,17 +2123,23 @@ bool compilePackGeometry(InteropRenderer* renderer, const std::string& hooks, st
             release(errors);
             return result;
         };
-        // Ten independent compilations: run them concurrently so a pack loads no slower than before.
+        // Compile independent stages concurrently, including the optional mirrored translucent programs.
         std::vector<std::future<Compiled>> jobs;
         for (UINT variant = 0; variant < 2; ++variant) {
-            jobs.push_back(std::async(std::launch::async, compile, "vsMain", "vs_5_1", false, variant == 1));
+            jobs.push_back(std::async(std::launch::async, compile, "vsMain", "vs_5_1", false, variant == 1, false));
             for (UINT index = 0; index < kEntries; ++index)
-                jobs.push_back(std::async(std::launch::async, compile, entries[index], "ps_5_1", index == 1, variant == 1));
+                jobs.push_back(std::async(std::launch::async, compile, entries[index], "ps_5_1", index == 1, variant == 1, false));
+        }
+        const size_t requiredStages = jobs.size();
+        if (directTranslucency) for (UINT variant = 0; variant < 2; ++variant) {
+            jobs.push_back(std::async(std::launch::async, compile, "vsMain", "vs_5_1", false, variant == 1, true));
+            jobs.push_back(std::async(std::launch::async, compile, "psTranslucent", "ps_5_1", false, variant == 1, true));
         }
         std::vector<Compiled> compiled;
         for (auto& job : jobs) compiled.push_back(job.get());
         auto releaseCompiled = [&compiled]() { for (auto& item : compiled) release(item.code); };
-        for (auto& item : compiled) {
+        for (size_t index = 0; index < requiredStages; ++index) {
+            const auto& item = compiled[index];
             if (!item.error.empty()) {
                 failure = item.error;
                 releaseCompiled();
@@ -2015,8 +2154,10 @@ bool compilePackGeometry(InteropRenderer* renderer, const std::string& hooks, st
         bool success = true;
         for (UINT variant = 0; variant < 2 && success; ++variant) {
             ID3DBlob* vertex = compiled[variant * (kEntries + 1)].code;
+            const bool vertexReadsShadow = readsTerrainShadow(vertex);
             for (UINT index = 0; index < kEntries && success; ++index) {
                 ID3DBlob* pixel = compiled[variant * (kEntries + 1) + 1 + index].code;
+                if (index < 3) readsShadow[variant][index] = vertexReadsShadow || readsTerrainShadow(pixel);
                 auto desc = terrainPipelineDescription(renderer);
                 desc.VS = {vertex->GetBufferPointer(), vertex->GetBufferSize()};
                 desc.PS = {pixel->GetBufferPointer(), pixel->GetBufferSize()};
@@ -2028,13 +2169,38 @@ bool compilePackGeometry(InteropRenderer* renderer, const std::string& hooks, st
                 }
                 success = SUCCEEDED(renderer->device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&candidates[variant][index])));
                 if (!success) failure = std::string(entries[index]) + ": incompatible geometry pipeline";
+                if (success && index < 2 && renderer->nativeOnly) {
+                    // Optional mirrored-winding variant for terrain drawn into the backend's scene.
+                    desc.RasterizerState.FrontCounterClockwise = FALSE;
+                    if (FAILED(renderer->device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&flippedCandidates[variant][index]))))
+                        flippedCandidates[variant][index] = nullptr;
+                }
+            }
+        }
+        if (success && directTranslucency) for (UINT variant = 0; variant < 2; ++variant) {
+            auto* vertex = compiled[requiredStages + variant * 2].code;
+            auto* pixel = compiled[requiredStages + variant * 2 + 1].code;
+            if (!vertex || !pixel) continue; // the regular path remains available
+            auto desc = terrainPipelineDescription(renderer);
+            desc.VS = {vertex->GetBufferPointer(), vertex->GetBufferSize()};
+            desc.PS = {pixel->GetBufferPointer(), pixel->GetBufferSize()};
+            configureTranslucentState(desc);
+            desc.RasterizerState.FrontCounterClockwise = FALSE;
+            if (SUCCEEDED(renderer->device->CreateGraphicsPipelineState(&desc,
+                    IID_PPV_ARGS(&flippedTranslucentCandidates[variant])))) {
+                readsShadow[variant][2] |= readsTerrainShadow(vertex) || readsTerrainShadow(pixel);
             }
         }
         releaseCompiled();
         if (!success) {
             for (auto& variant : candidates) for (auto*& pipeline : variant) release(pipeline);
+            for (auto& variant : flippedCandidates) for (auto*& pipeline : variant) release(pipeline);
             return false;
         }
+    }
+    for (UINT variant = 0; variant < 2; ++variant) for (UINT index = 0; index < 2; ++index) {
+        release(renderer->packFlipped[variant][index]);
+        renderer->packFlipped[variant][index] = flippedCandidates[variant][index];
     }
     for (UINT index = 0; index < kEntries; ++index) {
         release(renderer->packTerrainPipelines[index]);
@@ -2042,7 +2208,12 @@ bool compilePackGeometry(InteropRenderer* renderer, const std::string& hooks, st
         renderer->packTerrainPipelines[index] = candidates[0][index];
         renderer->packLeanPipelines[index] = candidates[1][index];
     }
+    for (UINT variant = 0; variant < 2; ++variant) {
+        release(renderer->packFlippedTranslucent[variant]);
+        renderer->packFlippedTranslucent[variant] = flippedTranslucentCandidates[variant];
+    }
     renderer->packChangesVertices = changesVertices;
+    std::memcpy(renderer->packReadsShadow, readsShadow, sizeof(readsShadow));
     if (hooks.empty()) renderer->packSceneInputs = renderer->packShadows = false;
     renderer->visibleOrderValid = false;
     return true;
@@ -2208,13 +2379,7 @@ bool createExtensionResources(InteropRenderer* renderer, JNIEnv* env, bool force
 }
 
 bool hasFullscreenVertexDirective(const std::string& source) {
-    constexpr char marker[] = "// direct:fullscreen-vertex";
-    for (auto pos = source.find(marker); pos != std::string::npos; pos = source.find(marker, pos + sizeof(marker) - 1)) {
-        const auto end = pos + sizeof(marker) - 1;
-        if ((pos == 0 || source[pos - 1] == '\n')
-                && (end == source.size() || source[end] == '\n' || source.compare(end, 2, "\r\n") == 0)) return true;
-    }
-    return false;
+    return hasShaderDirective(source, "// direct:fullscreen-vertex");
 }
 
 bool configureExtensionPasses(InteropRenderer* renderer, const std::vector<std::string>& sources,
@@ -2516,7 +2681,7 @@ bool initializeInteropRenderer(InteropRenderer* renderer, jint width, jint heigh
         throwJava(env, "DX12/OpenGL interop could not create a Direct3D 12 command queue.");
         return false;
     }
-    if (!renderer->phase0Replay && !createInteropDevice(renderer, env)) return false;
+    if (!renderer->phase0Replay && !renderer->nativeOnly && !createInteropDevice(renderer, env)) return false;
     if (!createDescriptorHeaps(renderer) || !createCommandObjects(renderer)
             || !createUploadRingBuffers(renderer, uploadRingBytes, env)) {
         if (!env->ExceptionCheck()) {
@@ -2571,23 +2736,6 @@ bool initializeInteropRenderer(InteropRenderer* renderer, jint width, jint heigh
         startRecordWorker(renderer);
     }
     return true;
-}
-
-void extractFrustum(const float* m, Plane* planes) {
-    auto at = [m](int row, int column) { return m[column * 4 + row]; };
-    for (int index = 0; index < 6; ++index) {
-        const int axis = index / 2;
-        const float sign = index % 2 == 0 ? 1.0f : -1.0f;
-        Plane plane = {};
-        if (axis == 2 && sign > 0.0f) { // near: z >= 0 (clip D3D)
-            plane = {at(2, 0), at(2, 1), at(2, 2), at(2, 3), 0.0f};
-        } else {
-            plane = {at(3, 0) + sign * at(axis, 0), at(3, 1) + sign * at(axis, 1),
-                    at(3, 2) + sign * at(axis, 2), at(3, 3) + sign * at(axis, 3), 0.0f};
-        }
-        plane.length = std::sqrt(plane.a * plane.a + plane.b * plane.b + plane.c * plane.c);
-        planes[index] = plane;
-    }
 }
 
 bool sphereVisible(const Plane* planes, float x, float y, float z, float radius) {
@@ -2734,10 +2882,22 @@ ID3D12PipelineState* packPipeline(const InteropRenderer* r, UINT entry) {
     return full && lean && allowed ? lean : full;
 }
 
+// Mirrored-winding pipeline for terrain drawn into the backend's scene; null when one is missing.
+ID3D12PipelineState* flippedTerrainPipeline(const InteropRenderer* r, bool opaque) {
+    ID3D12PipelineState* custom = packPipeline(r, opaque ? 0 : 1);
+    if (custom) {
+        const bool lean = custom == r->packLeanPipelines[opaque ? 0 : 1];
+        return r->packFlipped[lean ? 1 : 0][opaque ? 0 : 1];
+    }
+    return r->terrainEffectsActive ? r->flippedPipelines[opaque ? 0 : 1] : r->flippedPipelines[opaque ? 2 : 3];
+}
+
 void beginTerrainPass(InteropRenderer* renderer, ID3D12GraphicsCommandList* list, PassRole role) {
-    const D3D12_CPU_DESCRIPTOR_HANDLE rtv = renderer->rtvHeap->GetCPUDescriptorHandleForHeapStart();
-    const D3D12_CPU_DESCRIPTOR_HANDLE dsv = renderer->dsvHeap->GetCPUDescriptorHandleForHeapStart();
-    const bool clear = role != PassRole::Cutout;
+    const bool scene = renderer->intoScene;
+    const D3D12_CPU_DESCRIPTOR_HANDLE rtv = (scene ? renderer->sceneTargetRtv : renderer->rtvHeap)->GetCPUDescriptorHandleForHeapStart();
+    const D3D12_CPU_DESCRIPTOR_HANDLE dsv = (scene ? renderer->sceneTargetDsv : renderer->dsvHeap)->GetCPUDescriptorHandleForHeapStart();
+    // The scene already holds the sky and OpenGL's cleared depth: draw over it.
+    const bool clear = role != PassRole::Cutout && !scene;
     list->OMSetRenderTargets(1, &rtv, TRUE, &dsv);
     if (clear) {
         list->ClearRenderTargetView(rtv, renderer->phase0Replay ? renderer->viewProjection + 16 : kClearColor, 0, nullptr);
@@ -2750,7 +2910,8 @@ void beginTerrainPass(InteropRenderer* renderer, ID3D12GraphicsCommandList* list
     list->SetDescriptorHeaps(1, heaps);
     list->SetGraphicsRootSignature(renderer->rootSignature);
     ID3D12PipelineState* custom = packPipeline(renderer, role == PassRole::Opaque ? 0 : 1);
-    list->SetPipelineState(custom ? custom : renderer->terrainEffectsActive
+    if (scene) list->SetPipelineState(flippedTerrainPipeline(renderer, role == PassRole::Opaque));
+    else list->SetPipelineState(custom ? custom : renderer->terrainEffectsActive
             ?(role==PassRole::Opaque?renderer->opaquePipeline:renderer->cutoutPipeline)
             :(role==PassRole::Opaque?renderer->fastOpaquePipeline:renderer->fastCutoutPipeline));
     list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -2759,7 +2920,10 @@ void beginTerrainPass(InteropRenderer* renderer, ID3D12GraphicsCommandList* list
     const D3D12_RECT scissor = {0, 0, static_cast<LONG>(renderer->width), static_cast<LONG>(renderer->height)};
     list->RSSetViewports(1, &viewport);
     list->RSSetScissorRects(1, &scissor);
-    list->SetGraphicsRoot32BitConstants(0, 28, renderer->viewProjection, 0);
+    float frame[28];
+    std::memcpy(frame, renderer->viewProjection, sizeof(frame));
+    if (scene) frame[23] = 1.0f; // fogParams.w: mirror clip-space Y in vsMain
+    list->SetGraphicsRoot32BitConstants(0, 28, frame, 0);
     list->SetGraphicsRootConstantBufferView(3,renderer->slots[renderer->slotIndex].passConstants->GetGPUVirtualAddress()+kMaxExtensionPasses*1024);
     list->SetGraphicsRootDescriptorTable(2, renderer->srvHeap->GetGPUDescriptorHandleForHeapStart());
 }
@@ -2941,6 +3105,7 @@ bool submitUploads(InteropRenderer* renderer) {
 }
 
 bool copyToInteropTexture(InteropRenderer* renderer, bool exportDepth = true) {
+    if (renderer->d3d11On12 == nullptr) return false; // DX12 alone always selects the native bridge
     // Both APIs submit to the same queue. Acquire/release plus Flush preserve GPU order;
     // a CPU wait before this copy serializes the renderer unnecessarily.
     ID3D11Resource* wrapped[] = {renderer->wrappedColor, renderer->wrappedDepth};
@@ -2961,6 +3126,7 @@ bool copyToInteropTexture(InteropRenderer* renderer, bool exportDepth = true) {
 // GL has completed its writes and released the WGL lock. An aliased color target
 // normally remains acquired from the preceding export; only depth needs acquiring then.
 bool importScene(InteropRenderer* renderer) {
+    if (renderer->d3d11On12 == nullptr) return false;
     ID3D11Resource* wrapped[] = {renderer->wrappedColor, renderer->wrappedDepth};
     const UINT first = renderer->colorAcquired ? 1u : 0u;
     renderer->d3d11On12->AcquireWrappedResources(wrapped + first, 2 - first);
@@ -2983,13 +3149,14 @@ void releaseBridgeInterop(InteropRenderer* r) {
     if (r->colorAcquired) wrapped[count++] = r->wrappedColor;
     if (r->depthBridgeAcquired) wrapped[count++] = r->wrappedDepthBridge;
     if (r->worldOutputAcquired) wrapped[count++] = r->wrappedWorldOutput;
-    if (count == 0) return;
+    if (count == 0 || r->d3d11On12 == nullptr) return;
     r->d3d11On12->ReleaseWrappedResources(wrapped, count);
     r->d3d11Context->Flush();
     r->colorAcquired = r->depthBridgeAcquired = r->worldOutputAcquired = false;
 }
 
 bool acquireBridgeInterop(InteropRenderer* r) {
+    if (r->d3d11On12 == nullptr) return true; // no OpenGL consumer to hand the images to
     ID3D11Resource* wrapped[3];
     UINT count = 0;
     if (!r->colorAcquired) wrapped[count++] = r->wrappedColor;
@@ -3027,7 +3194,7 @@ bool importTranslucentDepth(InteropRenderer* r, FrameSlot& slot) {
 // one), returns the bridge to COMMON and hands both images to D3D11On12 for the next WGL lock.
 bool bridgeEnd(InteropRenderer* r, FrameSlot& slot, bool exportDepth) {
     if (!r->directBridge) return true;
-    if (g_backendOnly) exportDepth = false; // nobody samples the bridge after this frame
+    if (backendOwnsImages(r)) exportDepth = false; // nobody samples the bridge after this frame
     if (exportDepth) {
         auto* list = r->bridgeEndList;
         if (FAILED(slot.bridgeEnd->Reset()) || FAILED(list->Reset(slot.bridgeEnd, nullptr))) return false;
@@ -3044,7 +3211,7 @@ bool bridgeEnd(InteropRenderer* r, FrameSlot& slot, bool exportDepth) {
         r->queue->ExecuteCommandLists(1, lists);
 
     }
-    return g_backendOnly ? true : acquireBridgeInterop(r);
+    return backendOwnsImages(r) ? true : acquireBridgeInterop(r);
 }
 
 bool recordExtensionPasses(InteropRenderer* renderer, FrameSlot& slot, UINT64 frameIndex,
@@ -3581,6 +3748,7 @@ bool configureWorldGraph(InteropRenderer* r, const std::vector<std::string>& sou
     }
     for (auto& pass : r->worldPasses) release(pass.pipeline);
     r->worldPasses = std::move(candidates);
+    resetFlippedWorldPass(r);
     r->graph.descriptorKeys.fill(0);
     if (!r->extensionTargets[0] || !r->extensionTargets[1] || !r->extensionRtvHeap || !r->extensionSrvHeap) {
         releaseExtensionResources(r);
@@ -3615,6 +3783,147 @@ bool snapshotTerrainDepth(InteropRenderer* r, FrameSlot& slot) {
     return true;
 }
 
+void resetFlippedWorldPass(InteropRenderer* r) {
+    release(r->flippedWorldPass);
+    r->flippedWidth = r->flippedHeight = 0;
+    r->flippedTried = false;
+    r->flippedStatus.clear();
+    r->offeredScene = nullptr;
+}
+
+// Row-flipped variant of the last world pass, for DX12 alone: it draws into the backend's scene, whose rows are
+// bottom-up (OpenGL order), while its pixel shader still sees the top-down pixel coordinates it was written for.
+// SV_Position becomes an ordinary interpolator that the vertex shader fills with the logical pixel position, and ddy
+// is negated: with an even height the 2x2 quads hold the same pixel pairs, upside down, so every derivative keeps its
+// magnitude and ddy only changes sign. Anything this cannot prove keeps the copy: compute or multi-output passes,
+// SV_Position spelled other ways, a custom vertex shader that is not a plain passVertex(uint : SV_VertexID).
+bool buildFlippedWorldPass(InteropRenderer* r, UINT width, UINT height) {
+    if (r->flippedTried && r->flippedWidth == width && r->flippedHeight == height) return r->flippedWorldPass != nullptr;
+    release(r->flippedWorldPass);
+    r->flippedTried = true;
+    r->flippedWidth = width;
+    r->flippedHeight = height;
+    auto refuse = [&](const std::string& why) { r->flippedStatus = "copy (" + why + ")"; return false; };
+    if (r->worldPasses.empty()) return refuse("no world pass");
+    const ExtensionPass& pass = r->worldPasses.back();
+    if (pass.compute || pass.hdr || pass.outputCount != 1 || pass.outputs[0] >= 0) return refuse("last pass is not a single rgba8 chain output");
+    const std::string& source = pass.source;
+    // With an odd height the flipped quads pair different rows: only a pass without derivatives stays exact.
+    static const std::regex derivatives(R"(\bdd[xy](_fine|_coarse)?\s*\(|\bfwidth\s*\(|\.Sample(Bias|Cmp)?\s*\(|CalculateLevelOfDetail)");
+    // Odd height with derivatives: the 2x2 quads pair each row with the one above instead of below, so a derivative is
+    // a backward instead of a forward difference. That is a sub-pixel change in mip selection or fwidth, accepted
+    // unless -Ddirect.dx12.exactWorldScene=true (g_exactWorldScene) asks for the copy.
+    if (g_exactWorldScene && (height & 1u) != 0 && std::regex_search(source, derivatives)) return refuse("odd height and the pass uses derivatives");
+    if (source.find("DIRECT_LOGICAL_POSITION") != std::string::npos) return refuse("reserved name in use");
+    for (size_t at = 0; at + 11 <= source.size(); ++at) {
+        if (_strnicmp(source.c_str() + at, "sv_position", 11) != 0) continue;
+        if (source.compare(at, 11, "SV_Position") != 0 && source.compare(at, 11, "SV_POSITION") != 0)
+            return refuse("unusual SV_Position spelling");
+    }
+    const bool customVertex = hasFullscreenVertexDirective(source);
+    const std::string size = "float2(" + std::to_string(width) + ".0, " + std::to_string(height) + ".0)";
+    static const char kRename[] =
+            "#define SV_Position DIRECT_LOGICAL_POSITION\n#define SV_POSITION DIRECT_LOGICAL_POSITION\n"
+            "#define ddy(x) (-ddy(x))\n#define ddy_fine(x) (-ddy_fine(x))\n#define ddy_coarse(x) (-ddy_coarse(x))\n";
+    std::string pixelSource = kRename + source;
+    std::string vertexSource;
+    const char* vertexEntry = "vsMain";
+    if (customVertex) {
+        std::smatch match;
+        static const std::regex signature(R"((\w+)\s+passVertex\s*\(\s*uint\s+\w+\s*:\s*SV_VertexID\s*\))");
+        if (!std::regex_search(source, match, signature)) return refuse("custom vertex signature");
+        const std::string type = match[1].str();
+        const std::regex structHead("struct\\s+" + type + "\\s*\\{");
+        if (!std::regex_search(source, match, structHead)) return refuse("custom vertex struct");
+        const size_t open = static_cast<size_t>(match.position(0) + match.length(0));
+        const size_t close = source.find('}', open);
+        if (close == std::string::npos) return refuse("custom vertex struct");
+        const std::string body = source.substr(open, close - open);
+        static const std::regex member(R"(float4\s+(\w+)\s*:\s*SV_(?:Position|POSITION)\s*;)");
+        if (!std::regex_search(body, match, member)) return refuse("custom vertex position member");
+        const std::string field = match[1].str();
+        // The real position is appended last, so the pixel shader's inputs keep their registers.
+        vertexSource = pixelSource + "\nstruct DirectFlipVertexOut { " + type + " inner; float4 directClip : sV_pOSITION; };\n"
+                "DirectFlipVertexOut directFlipVertex(uint directId : SV_VertexID) {\n"
+                "    DirectFlipVertexOut o; o.inner = passVertex(directId);\n"
+                "    float4 clip = o.inner." + field + ";\n"
+                "    o.directClip = float4(clip.x, -clip.y, clip.z, clip.w);\n"
+                "    float2 ndc = clip.xy / clip.w;\n"
+                "    o.inner." + field + " = float4((ndc * float2(0.5, -0.5) + 0.5) * " + size + ", clip.z / clip.w, clip.w);\n"
+                "    return o;\n}\n";
+        vertexEntry = "directFlipVertex";
+    } else {
+        vertexSource = "struct DirectFlipOut { float4 logical : DIRECT_LOGICAL_POSITION; float4 position : SV_Position; };\n"
+                "DirectFlipOut vsMain(uint vertexId : SV_VertexID) {\n"
+                "    float2 corner = float2((vertexId << 1) & 2, vertexId & 2);\n"
+                "    float2 ndc = corner * float2(2.0, -2.0) + float2(-1.0, 1.0);\n"
+                "    DirectFlipOut o;\n"
+                "    o.position = float4(ndc.x, -ndc.y, 0.0, 1.0);\n"
+                "    o.logical = float4(corner * " + size + ", 0.0, 1.0);\n"
+                "    return o;\n}\n";
+    }
+    const D3D_SHADER_MACRO macros[] = {{"DIRECT_WORLD_GRAPH", "1"}, {"DIRECT_GRAPHICS", "1"},
+            {customVertex ? "DIRECT_FULLSCREEN_VERTEX" : nullptr, customVertex ? "1" : nullptr}, {nullptr, nullptr}};
+    ID3DBlob* vertex = nullptr;
+    ID3DBlob* pixel = nullptr;
+    ID3DBlob* log = nullptr;
+    HRESULT result = compilePackStage(r, vertexSource, customVertex ? macros : nullptr, vertexEntry, "vs_5_1",
+            kTerrainCompileFlags, &vertex, &log);
+    if (SUCCEEDED(result)) {
+        release(log);
+        result = compilePackStage(r, pixelSource, macros, "main", "ps_5_1", kTerrainCompileFlags, &pixel, &log);
+    }
+    if (FAILED(result)) {
+        std::string error = log ? std::string(static_cast<const char*>(log->GetBufferPointer()), log->GetBufferSize()) : "";
+        release(log);
+        release(vertex);
+        release(pixel);
+        if (error.size() > 300) error.resize(300);
+        return refuse("variant does not compile: " + error);
+    }
+    release(log);
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC description = {};
+    description.pRootSignature = r->graph.rootSignature;
+    description.VS = {vertex->GetBufferPointer(), vertex->GetBufferSize()};
+    description.PS = {pixel->GetBufferPointer(), pixel->GetBufferSize()};
+    auto& blend = description.BlendState.RenderTarget[0];
+    blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    blend.SrcBlend = blend.SrcBlendAlpha = D3D12_BLEND_ONE;
+    blend.DestBlend = blend.DestBlendAlpha = D3D12_BLEND_ZERO;
+    blend.BlendOp = blend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+    blend.LogicOp = D3D12_LOGIC_OP_NOOP;
+    description.SampleMask = UINT_MAX;
+    description.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    description.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    description.RasterizerState.DepthClipEnable = TRUE;
+    description.DepthStencilState.DepthEnable = FALSE;
+    description.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    description.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    description.NumRenderTargets = 1;
+    description.RTVFormats[0] = kColorFormat;
+    description.SampleDesc.Count = 1;
+    std::wstring name = L"direct.world.flipped." + std::to_wstring(std::hash<std::string>{}(source)) + L"."
+            + std::to_wstring(width) + L"x" + std::to_wstring(height) + L".v1";
+    result = createCachedPipeline(r, name.c_str(), description, &r->flippedWorldPass);
+    release(vertex);
+    release(pixel);
+    if (FAILED(result)) {
+        r->flippedWorldPass = nullptr;
+        return refuse("variant pipeline creation failed");
+    }
+    if (!r->sceneRtvHeap) {
+        D3D12_DESCRIPTOR_HEAP_DESC heap = {};
+        heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        heap.NumDescriptors = 1;
+        if (FAILED(r->device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&r->sceneRtvHeap)))) {
+            release(r->flippedWorldPass);
+            return refuse("no descriptor heap");
+        }
+    }
+    r->flippedStatus = customVertex ? "direct (custom vertex)" : "direct";
+    return true;
+}
+
 // Records the configured world passes. Bindings: t0 chain input, t1 scene depth, t2 original color,
 // t3 terrain-only depth, t4-t11 pack buffers, t12-t19 their previous frame, u0-u7 compute outputs,
 // b0 frame data and uniforms, b1 output and buffer sizes, s0 linear and s1 point clamp samplers.
@@ -3640,6 +3949,10 @@ bool recordWorldGraph(InteropRenderer* r, FrameSlot& slot, UINT64 frameIndex, co
     barriers.push_back(transition(depth, depthRest, kGraphRead));
     std::array<D3D12_RESOURCE_STATES, kPassTargets> chainStates;
     chainStates.fill(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    // DX12 alone: the last pass draws into the backend's scene (see buildFlippedWorldPass).
+    ID3D12Resource* scene = forwardColor && r->offeredScene && buildFlippedWorldPass(r, r->width, r->height)
+            ? r->offeredScene : nullptr;
+    bool wroteScene = false;
     const UINT8 descriptorKey = static_cast<UINT8>(1 + g.parity + (bridgeDepth ? 2 : 0));
     flush();
     auto current = [&](UINT i) { return g.specs[i].history ? g.parity : 0u; };
@@ -3666,7 +3979,7 @@ bool recordWorldGraph(InteropRenderer* r, FrameSlot& slot, UINT64 frameIndex, co
     DXGI_FORMAT chainFormat = kColorFormat;
     UINT chainIndex = 0;
     // Hybrid: the last pass draws straight into the image OpenGL presents (no copy into colorTarget afterwards).
-    const bool intoWorldOutput = !forwardColor && r->worldOutputShared && r->worldOutput && r->directBridge && !g_backendOnly
+    const bool intoWorldOutput = !forwardColor && r->worldOutputShared && r->worldOutput && r->directBridge && !backendOwnsImages(r)
             && !r->worldPasses.empty() && !r->worldPasses.back().compute;
     bool wroteWorldOutput = false;
     const auto cpuBase = g.srvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -3682,7 +3995,16 @@ bool recordWorldGraph(InteropRenderer* r, FrameSlot& slot, UINT64 frameIndex, co
         bool written[kPackBuffers] = {};
         for (UINT j = 0; j < pass.outputCount; ++j) {
             const int output = pass.outputs[j];
-            if (output < 0 && intoWorldOutput && p + 1 == r->worldPasses.size() && !pass.hdr) {
+            if (output < 0 && scene && p + 1 == r->worldPasses.size()) {
+                outputTarget = UINT_MAX; // the backend's scene: left as a render target for the backend
+                chainOutput = outputs[j] = scene;
+                D3D12_RENDER_TARGET_VIEW_DESC view = {};
+                view.Format = kColorFormat;
+                view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+                rtvs[j] = r->sceneRtvHeap->GetCPUDescriptorHandleForHeapStart();
+                r->device->CreateRenderTargetView(scene, &view, rtvs[j]);
+                wroteScene = true;
+            } else if (output < 0 && intoWorldOutput && p + 1 == r->worldPasses.size() && !pass.hdr) {
                 outputTarget = UINT_MAX; // worldOutput: RENDER_TARGET at rest, no chain state
                 chainOutput = outputs[j] = r->worldOutput;
                 rtvs[j] = r->worldOutputRtv->GetCPUDescriptorHandleForHeapStart();
@@ -3742,6 +4064,10 @@ bool recordWorldGraph(InteropRenderer* r, FrameSlot& slot, UINT64 frameIndex, co
         const D3D12_RESOURCE_STATES writeState = pass.compute ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_RENDER_TARGET;
         for (UINT j = 0; j < pass.outputCount; ++j) {
             if (outputs[j] == r->worldOutput && pass.outputs[j] < 0) continue; // already a render target
+            if (scene && outputs[j] == scene) {
+                if (r->offeredSceneState != writeState) barriers.push_back(transition(scene, r->offeredSceneState, writeState));
+                continue;
+            }
             const auto before = pass.outputs[j] < 0 ? chainStates[outputTarget] : kGraphRead;
             barriers.push_back(transition(outputs[j], before, writeState));
         }
@@ -3765,7 +4091,7 @@ bool recordWorldGraph(InteropRenderer* r, FrameSlot& slot, UINT64 frameIndex, co
         srvTable.ptr += static_cast<UINT64>(table) * g.srvIncrement;
         auto uavTable = srvTable;
         uavTable.ptr += static_cast<UINT64>(kGraphSrvs) * g.srvIncrement;
-        list->SetPipelineState(pass.pipeline);
+        list->SetPipelineState(scene && p + 1 == r->worldPasses.size() ? r->flippedWorldPass : pass.pipeline);
         if (pass.compute) {
             list->SetComputeRootConstantBufferView(0, cbv);
             list->SetComputeRoot32BitConstants(1, kGraphRootConstants, sizes, 0);
@@ -3786,6 +4112,7 @@ bool recordWorldGraph(InteropRenderer* r, FrameSlot& slot, UINT64 frameIndex, co
         }
         for (UINT j = 0; j < pass.outputCount; ++j) {
             if (outputs[j] == r->worldOutput && pass.outputs[j] < 0) continue; // stays a render target for OpenGL
+            if (scene && outputs[j] == scene) continue; // the backend tracks it as a render target from here
             auto after = kGraphRead;
             if (pass.outputs[j] < 0) {
                 if (p + 1 == r->worldPasses.size()) {
@@ -3803,8 +4130,9 @@ bool recordWorldGraph(InteropRenderer* r, FrameSlot& slot, UINT64 frameIndex, co
         }
     }
     r->worldOutputUsed = wroteWorldOutput;
+    r->lastWorldWroteScene = wroteScene;
     if (forwardColor) {
-        *forwardColor = chain;
+        *forwardColor = wroteScene ? nullptr : chain;
         barriers.push_back(transition(r->colorTarget, kGraphRead, D3D12_RESOURCE_STATE_RENDER_TARGET));
     } else if (wroteWorldOutput) {
         barriers.push_back(transition(r->colorTarget, kGraphRead, D3D12_RESOURCE_STATE_RENDER_TARGET));
@@ -3846,6 +4174,18 @@ void releaseSceneColorSnapshot(InteropRenderer* r){
 void releaseSceneSnapshots(InteropRenderer* r){
     releaseSceneColorSnapshot(r);release(r->sceneDepth);setDepthSrv(r,nullptr,65);
 }
+/** A section's vertex bounds, grown by margin, in camera-relative coordinates, against shadowCasterNeeded. */
+bool sectionShadowCasterNeeded(const float* shadow, const Plane* frustum, const float* travel, const TerrainSection* section,
+        double x, double y, double z, float margin) {
+    const float low[3] = {static_cast<float>(section->x - x) + section->boundsMin[0] - margin,
+            static_cast<float>(section->y - y) + section->boundsMin[1] - margin,
+            static_cast<float>(section->z - z) + section->boundsMin[2] - margin};
+    const float high[3] = {static_cast<float>(section->x - x) + section->boundsMax[0] + margin,
+            static_cast<float>(section->y - y) + section->boundsMax[1] + margin,
+            static_cast<float>(section->z - z) + section->boundsMax[2] + margin};
+    return shadowCasterNeeded(shadow, frustum, travel, low, high);
+}
+
 bool prepareGeometry(InteropRenderer* r,FrameSlot& slot,double x,double y,double z,JNIEnv* env){
     using namespace DirectX;
     auto* c=r->geometryConstants;std::fill(c,c+kGeometryConstantCount,0.0f);
@@ -3869,7 +4209,18 @@ bool prepareGeometry(InteropRenderer* r,FrameSlot& slot,double x,double y,double
     std::memcpy(c+60,r->cameraOffset,12);
     if(r->packTerrainPipelines[0]||c[18]>0||c[67]>0){XMFLOAT4X4 world;std::memcpy(&world,r->viewProjection,64);auto matrix=XMLoadFloat4x4(&world);XMFLOAT4X4 inverse;XMStoreFloat4x4(&inverse,XMMatrixInverse(nullptr,matrix));std::memcpy(c+28,&inverse,64);std::memcpy(c+44,&world,64);}
     r->shadowRecorded=false;r->shadowDrawCount=0;
+    r->shadowCulledCount = 0;
+    bool renderShadow = false;
     if((c[16]>0 || r->packShadows) && c[25]>.02f){
+        auto eye=XMVectorSet(c[20]*128,c[21]*128,c[22]*128,1);auto view=XMMatrixLookAtLH(eye,XMVectorZero(),XMVectorSet(0,0,1,0));auto projection=XMMatrixOrthographicLH(96,96,.1f,256);
+        XMFLOAT4X4 shadow;XMStoreFloat4x4(&shadow,XMMatrixMultiply(view,projection));std::memcpy(c,&shadow,64);c[24]=1;
+        // The matrix and flag remain available to packs even when none of the selected programs read t66.
+        renderShadow = c[16] > 0
+                || r->packReadsShadow[r->packLeanOpaque ? 1 : 0][0]
+                || r->packReadsShadow[r->packLeanOpaque ? 1 : 0][1]
+                || r->packReadsShadow[r->packLeanTranslucent ? 1 : 0][2];
+    }
+    if (renderShadow) {
         UINT size=r->packShadows?1024:r->geometrySettings[4]<.5f?512:r->geometrySettings[4]<1.5f?1024:2048;
         if(r->shadowSize!=size){
             if (!waitForTerrainBindings(r, env)) return false;
@@ -3880,8 +4231,6 @@ bool prepareGeometry(InteropRenderer* r,FrameSlot& slot,double x,double y,double
             if(FAILED(r->device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,&clear,IID_PPV_ARGS(&r->shadowMap)))||FAILED(r->device->CreateDescriptorHeap(&dsv,IID_PPV_ARGS(&r->shadowDsv)))){throwJava(env,"Shadow map allocation failed");return false;}
             D3D12_DEPTH_STENCIL_VIEW_DESC view={};view.Format=kDepthFormat;view.ViewDimension=D3D12_DSV_DIMENSION_TEXTURE2D;r->device->CreateDepthStencilView(r->shadowMap,&view,r->shadowDsv->GetCPUDescriptorHandleForHeapStart());setDepthSrv(r,r->shadowMap,66);r->shadowSize=size;
         }
-        auto eye=XMVectorSet(c[20]*128,c[21]*128,c[22]*128,1);auto view=XMMatrixLookAtLH(eye,XMVectorZero(),XMVectorSet(0,0,1,0));auto projection=XMMatrixOrthographicLH(96,96,.1f,256);
-        XMFLOAT4X4 shadow;XMStoreFloat4x4(&shadow,XMMatrixMultiply(view,projection));std::memcpy(c,&shadow,64);c[24]=1;
     } else if (r->shadowMap) {
         if (!waitForTerrainBindings(r, env)) return false;
         release(r->shadowMap);
@@ -3890,7 +4239,7 @@ bool prepareGeometry(InteropRenderer* r,FrameSlot& slot,double x,double y,double
         setDepthSrv(r, nullptr, 66);
     }
     std::memcpy(slot.passConstantsMapped+kMaxExtensionPasses*1024,c,sizeof(r->geometryConstants));
-    if(c[24]>.5f){
+    if(renderShadow){
         auto* list=r->shadowList;if(FAILED(slot.shadow->Reset())||FAILED(list->Reset(slot.shadow,packPipeline(r,3) ? packPipeline(r,3) : r->shadowPipeline))){throwJava(env,"Shadow command list reset failed");return false;}
         if(r->profiling)list->EndQuery(r->timestampHeap,D3D12_QUERY_TYPE_TIMESTAMP,r->slotIndex*2);
         auto toDepth=transition(r->shadowMap,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_DEPTH_WRITE);list->ResourceBarrier(1,&toDepth);
@@ -3898,9 +4247,16 @@ bool prepareGeometry(InteropRenderer* r,FrameSlot& slot,double x,double y,double
         D3D12_VIEWPORT viewport={0,0,static_cast<float>(r->shadowSize),static_cast<float>(r->shadowSize),0,1};D3D12_RECT rect={0,0,static_cast<LONG>(r->shadowSize),static_cast<LONG>(r->shadowSize)};list->RSSetViewports(1,&viewport);list->RSSetScissorRects(1,&rect);
         ID3D12DescriptorHeap* heaps[]={r->srvHeap};list->SetDescriptorHeaps(1,heaps);list->SetGraphicsRootSignature(r->rootSignature);list->SetGraphicsRootDescriptorTable(2,r->srvHeap->GetGPUDescriptorHandleForHeapStart());list->SetGraphicsRootConstantBufferView(3,slot.passConstants->GetGPUVirtualAddress()+kMaxExtensionPasses*1024);list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         float frame[28]={};std::memcpy(frame,c,64);list->SetGraphicsRoot32BitConstants(0,28,frame,0);
+        // A pack that moves vertices in its own shader can move them anywhere: no culling then. Direct's own wind
+        // and wave displacement stays below 0.06 * strength blocks, inside the 1-block margin.
+        const bool cullCasters=!r->shadowCullingDisabled&&!r->packChangesVertices;
+        Plane cameraPlanes[6];
+        if(cullCasters)extractFrustum(r->viewProjection,cameraPlanes);
+        float travel[3]={-c[20],-c[21],-c[22]};
         for(const auto* section:r->sectionList){
             if(r->useShadowKeys&&r->shadowKeys.find(section->key)==r->shadowKeys.end())continue;
             double dx=section->x+8-x,dy=section->y+8-y,dz=section->z+8-z;if(dx*dx+dy*dy+dz*dz>80*80)continue;
+            if(cullCasters&&!sectionShadowCasterNeeded(c,cameraPlanes,travel,section,x,y,z,1.0f)){r->shadowCulledCount++;continue;}
             list->IASetVertexBuffers(0,1,&section->vertexView);list->IASetIndexBuffer(&section->indexView);
             for(UINT layer=0;layer<3;layer++)if(section->layerIndexCounts[layer]){
                 r->shadowDrawCount++;
@@ -3910,6 +4266,67 @@ bool prepareGeometry(InteropRenderer* r,FrameSlot& slot,double x,double y,double
         auto toRead=transition(r->shadowMap,D3D12_RESOURCE_STATE_DEPTH_WRITE,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);list->ResourceBarrier(1,&toRead);if(FAILED(list->Close())){throwJava(env,"Shadow list close failed");return false;}
         ID3D12CommandList* lists[]={list};r->queue->ExecuteCommandLists(1,lists);r->shadowRecorded=true;
     }
+    return true;
+}
+
+struct TerrainSceneOffer { ID3D12Resource* color; ID3D12Resource* depth; ID3D12Fence* fence; UINT64 value; };
+TerrainSceneOffer g_terrainSceneOffer{};
+TerrainSceneOffer g_translucentSceneOffer{};
+// "direct" while the terrain is drawn into the backend's scene, otherwise why not; for the log.
+std::string g_terrainSceneStatus;
+
+bool ensureTerrainSceneViews(InteropRenderer* r) {
+    D3D12_DESCRIPTOR_HEAP_DESC heap = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+    if (!r->sceneTargetRtv && FAILED(r->device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&r->sceneTargetRtv)))) return false;
+    heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+    return r->sceneTargetDsv || SUCCEEDED(r->device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&r->sceneTargetDsv)));
+}
+
+void setTerrainSceneViews(InteropRenderer* r, const TerrainSceneOffer& offer) {
+    D3D12_RENDER_TARGET_VIEW_DESC rtv = {};
+    rtv.Format = kColorFormat;
+    rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+    r->device->CreateRenderTargetView(offer.color, &rtv, r->sceneTargetRtv->GetCPUDescriptorHandleForHeapStart());
+    D3D12_DEPTH_STENCIL_VIEW_DESC dsv = {};
+    dsv.Format = kDepthFormat;
+    dsv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+    r->device->CreateDepthStencilView(offer.depth, &dsv, r->sceneTargetDsv->GetCPUDescriptorHandleForHeapStart());
+}
+
+bool translucentNeedsSceneSnapshot(const InteropRenderer* r) {
+    return r->packSceneInputs || r->geometrySettings[1] > 0 || r->geometrySettings[2] > 0 || r->materialSettings[3] > 0;
+}
+
+// DX12 alone: whether this frame's opaque terrain goes straight into the offered scene, and its views if so.
+bool prepareTerrainIntoScene(InteropRenderer* r, const TerrainSceneOffer& offer) {
+    r->intoScene = false;
+    if (!offer.color || !offer.depth || !offer.fence) return false;
+    const char* refusal = nullptr;
+    if (!r->nativeOnly || !g_backendOnly) refusal = "the renderer shares its images with OpenGL";
+    else if (!r->extensionPasses.empty()) refusal = "extension passes read the terrain image";
+    else if (r->packSceneInputs) refusal = "the pack terrain samples the scene";
+    else if (r->graph.terrainDepth && !r->worldPasses.empty()) refusal = "a world pass reads the terrain-only depth";
+    else if (!flippedTerrainPipeline(r, true) || !flippedTerrainPipeline(r, false)) refusal = "no mirrored pipeline";
+    else {
+        const auto color = offer.color->GetDesc(), depth = offer.depth->GetDesc();
+        if (color.Width != r->width || color.Height != r->height || depth.Width != r->width || depth.Height != r->height)
+            refusal = "size differs";
+        else if (color.Format != kColorFormat || (depth.Format != DXGI_FORMAT_R32_TYPELESS && depth.Format != kDepthFormat))
+            refusal = "format differs";
+    }
+    if (!refusal && !ensureTerrainSceneViews(r)) refusal = "no scene descriptor heaps";
+    if (refusal) {
+        g_terrainSceneStatus = std::string("composite (") + refusal + ")";
+        return false;
+    }
+    setTerrainSceneViews(r, offer);
+    // The backend submitted the sky before offering: the terrain lists run after it on the GPU.
+    if (FAILED(r->queue->Wait(offer.fence, offer.value))) {
+        g_terrainSceneStatus = "composite (queue wait failed)";
+        return false;
+    }
+    r->intoScene = true;
+    g_terrainSceneStatus = "direct";
     return true;
 }
 
@@ -3924,6 +4341,10 @@ bool renderInteropFrame(InteropRenderer* renderer, const float* viewProjection,
     }
     const UINT64 glDoneValue = frameIndex;
     const UINT64 dxReadyValue = frameIndex + 1;
+    // Valid for this call only: a skipped frame must not leave it for a later one, whose sky was not submitted first.
+    const TerrainSceneOffer sceneOffer = g_terrainSceneOffer;
+    g_terrainSceneOffer = {};
+    renderer->sceneTerrainFence = 0;
     FrameSlot& slot = renderer->slots[renderer->slotIndex];
     bool slotReady = false;
     if (!currentFrameSlotReady(renderer, env, &slotReady)) {
@@ -3961,6 +4382,9 @@ bool renderInteropFrame(InteropRenderer* renderer, const float* viewProjection,
     }
     if(!prepareGeometry(renderer,slot,cameraX,cameraY,cameraZ,env))return false;
     prepareTerrainIndirectCommands(renderer, slot, drawTerrain, useExecuteIndirect);
+    // After the shadow pass was queued (it does not touch the scene), before the terrain lists.
+    const bool intoScene = prepareTerrainIntoScene(renderer, sceneOffer);
+    struct IntoSceneReset { InteropRenderer* r; ~IntoSceneReset() { r->intoScene = false; } } intoSceneReset{renderer};
     if (!recordTerrain(renderer, slot)) {
         throwJava(env, "DX12 terrain command lists could not be recorded.");
         return false;
@@ -3975,6 +4399,7 @@ bool renderInteropFrame(InteropRenderer* renderer, const float* viewProjection,
     if (renderer->visibleCutoutDraws) lists[listCount++] = renderer->cutoutList;
     if (!renderer->extensionPasses.empty()) lists[listCount++] = renderer->extensionList;
     renderer->queue->ExecuteCommandLists(listCount, lists);
+    renderer->sceneTerrainFence = intoScene ? dxReadyValue : 0;
     if (!snapshotTerrainDepth(renderer, slot)) {
         throwJava(env, "Direct could not record the terrain depth snapshot.");
         return false;
@@ -4185,6 +4610,7 @@ Java_com_redondoguibi_direct_NativeDx12_initializeInteropCached(JNIEnv* env, jcl
     g_shadersCompiled = 0;
     g_pipelineLibraryLoaded = false;
     InteropRenderer* renderer = new InteropRenderer{};
+    renderer->nativeOnly = !g_openGlBridgeRequested;
     if (cacheDirectory != nullptr) {
         const jchar* chars = env->GetStringChars(cacheDirectory, nullptr);
         if (chars != nullptr) {
@@ -4238,8 +4664,8 @@ Java_com_redondoguibi_direct_NativeDx12_resizeInterop(JNIEnv* env, jclass, jint 
     }
     bool acquired=renderer->colorAcquired||renderer->depthBridgeAcquired||renderer->worldOutputAcquired;
     releaseBridgeInterop(renderer);
-    renderer->d3d11Context->Flush();
-    if (acquired || g_backendOnly) {
+    if (renderer->d3d11Context) renderer->d3d11Context->Flush();
+    if (acquired || backendOwnsImages(renderer)) {
         // The terrain queue already waits for the backend's preceding use of
         // these images. Drain past that wait before releasing the targets.
         ID3D12Fence* drain=nullptr;
@@ -4565,6 +4991,22 @@ Java_com_redondoguibi_direct_NativeDx12_updateTerrainSectionV2(JNIEnv* env, jcla
     }
 
     TerrainSection* section = new TerrainSection{};
+    {
+        uint16_t low[3] = {0xFFFF, 0xFFFF, 0xFFFF}, high[3] = {0, 0, 0};
+        const auto* bytes = static_cast<const uint8_t*>(vertices);
+        for (jint i = 0; i < vertexCount; ++i) {
+            uint16_t position[3];
+            std::memcpy(position, bytes + static_cast<size_t>(i) * kVertexStride, sizeof(position));
+            for (int axis = 0; axis < 3; ++axis) {
+                low[axis] = (std::min)(low[axis], position[axis]);
+                high[axis] = (std::max)(high[axis], position[axis]);
+            }
+        }
+        for (int axis = 0; axis < 3; ++axis) {
+            section->boundsMin[axis] = low[axis] / 1024.0f - 16.0f;
+            section->boundsMax[axis] = high[axis] / 1024.0f - 16.0f;
+        }
+    }
     section->key = key;
     section->x = sectionX;
     section->y = sectionY;
@@ -4847,7 +5289,7 @@ Java_com_redondoguibi_direct_NativeDx12_setProfilingEnabled(JNIEnv* env, jclass,
     if (enabled && !renderer->worldTimestampHeap) {
         D3D12_QUERY_HEAP_DESC desc = {};
         desc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
-        desc.Count = kFramesInFlight * 3;
+        desc.Count = kWorldTimers * 3;
         if (FAILED(renderer->device->CreateQueryHeap(&desc, IID_PPV_ARGS(&renderer->worldTimestampHeap)))
                 || !createBuffer(renderer, D3D12_HEAP_TYPE_READBACK, desc.Count * sizeof(UINT64),
                     D3D12_RESOURCE_STATE_COPY_DEST, &renderer->worldTimestampReadback)) {
@@ -4895,6 +5337,21 @@ Java_com_redondoguibi_direct_NativeDx12_setFaceCullingEnabled(JNIEnv*, jclass, j
         g_interopRenderer->faceCullingDisabled = disabled;
         g_interopRenderer->visibleOrderValid = false;
     }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_redondoguibi_direct_NativeDx12_setShadowCasterCullingEnabled(JNIEnv*, jclass, jboolean enabled) {
+    if (g_interopRenderer != nullptr) g_interopRenderer->shadowCullingDisabled = enabled != JNI_TRUE;
+}
+
+/** {shadow draws, sections skipped by shadow-caster culling} of the last shadow pass. */
+extern "C" JNIEXPORT jintArray JNICALL
+Java_com_redondoguibi_direct_NativeDx12_shadowCasterStats(JNIEnv* env, jclass) {
+    jintArray result = env->NewIntArray(2);
+    if (result == nullptr || g_interopRenderer == nullptr) return result;
+    const jint values[2] = {static_cast<jint>(g_interopRenderer->shadowDrawCount), static_cast<jint>(g_interopRenderer->shadowCulledCount)};
+    env->SetIntArrayRegion(result, 0, 2, values);
+    return result;
 }
 
 /** {visible opaque/cutout indices, submitted indices} of the last selection, for tests/diagnostics. */
@@ -4960,13 +5417,14 @@ extern "C" JNIEXPORT jint JNICALL Java_com_redondoguibi_direct_NativeDx12_transl
 
 extern "C" JNIEXPORT jlong JNICALL Java_com_redondoguibi_direct_NativeDx12_acquireColorInteropTarget(JNIEnv* env,jclass){
     auto* r=g_interopRenderer;if(!r){throwJava(env,"Interop not initialized");return 0;}
+    if(!r->d3d11On12)return 0;
     if(!r->colorAcquired){ID3D11Resource* color=r->wrappedColor;r->d3d11On12->AcquireWrappedResources(&color,1);r->d3d11Context->Flush();r->colorAcquired=true;}
     return reinterpret_cast<jlong>(r->wrappedColor);
 }
 // The wrapped R32F depth bridge, acquired by D3D11On12 for WGL registration and validation; 0 when unavailable.
 extern "C" JNIEXPORT jlong JNICALL Java_com_redondoguibi_direct_NativeDx12_acquireDepthBridgeTarget(JNIEnv* env,jclass){
     auto* r=g_interopRenderer;if(!r){throwJava(env,"Interop not initialized");return 0;}
-    if(!r->wrappedDepthBridge||r->directBridge)return 0;
+    if(!r->d3d11On12||!r->wrappedDepthBridge||r->directBridge)return 0;
     if(!r->depthBridgeAcquired){r->d3d11On12->AcquireWrappedResources(&r->wrappedDepthBridge,1);r->d3d11Context->Flush();r->depthBridgeAcquired=true;}
     return reinterpret_cast<jlong>(r->wrappedDepthBridge);
 }
@@ -4974,6 +5432,7 @@ extern "C" JNIEXPORT jlong JNICALL Java_com_redondoguibi_direct_NativeDx12_acqui
 // both acquired, which is exactly the state OpenGL needs until the next D3D12 submission.
 extern "C" JNIEXPORT void JNICALL Java_com_redondoguibi_direct_NativeDx12_configureDirectBridge(JNIEnv* env,jclass,jboolean enabled){
     auto* r=g_interopRenderer;if(!r){throwJava(env,"Interop not initialized");return;}
+    if(r->nativeOnly)return; // always the native bridge
     if(enabled==JNI_TRUE&&(!r->colorAlias||!r->wrappedDepthBridge||!r->depthBridgeAcquired)){throwJava(env,"Depth bridge requires the aliased color target and an acquired depth bridge");return;}
     if(enabled!=JNI_TRUE&&r->depthBridgeAcquired){r->d3d11On12->ReleaseWrappedResources(&r->wrappedDepthBridge,1);r->d3d11Context->Flush();r->depthBridgeAcquired=false;}
     if(enabled==JNI_TRUE&&!r->colorAcquired){ID3D11Resource* color=r->wrappedColor;r->d3d11On12->AcquireWrappedResources(&color,1);r->d3d11Context->Flush();r->colorAcquired=true;}
@@ -4982,6 +5441,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_redondoguibi_direct_NativeDx12_config
 }
 extern "C" JNIEXPORT void JNICALL Java_com_redondoguibi_direct_NativeDx12_configureColorAlias(JNIEnv* env,jclass,jboolean enabled){
     auto* r=g_interopRenderer;if(!r){throwJava(env,"Interop not initialized");return;}
+    if(r->nativeOnly)return; // no OpenGL copy target exists
     releaseColorInterop(r);
     if(enabled==JNI_TRUE){r->colorAlias=true;release(r->interopTexture);}
     else{
@@ -4993,20 +5453,42 @@ extern "C" JNIEXPORT void JNICALL Java_com_redondoguibi_direct_NativeDx12_config
 
 extern "C" JNIEXPORT jint JNICALL Java_com_redondoguibi_direct_NativeDx12_renderTranslucentInterop(JNIEnv* env,jclass type,jfloatArray matrix,jdouble cameraX,jdouble cameraY,jdouble cameraZ,jlong frameIndex){
     auto* r=g_interopRenderer;
+    const TerrainSceneOffer sceneOffer = g_translucentSceneOffer;
+    g_translucentSceneOffer = {};
     if(!r||!matrix||env->GetArrayLength(matrix)!=28||frameIndex<0||frameIndex>=INT64_MAX-1){throwJava(env,"Invalid translucent frame");return -1;}
+    r->sceneTranslucentFence = 0;
     int status=Java_com_redondoguibi_direct_NativeDx12_translucentFrameStatus(env,type);if(status!=0)return status;
     auto& slot=r->slots[r->slotIndex];
     // Reject before importing the GL scene or recording commands. Every section's sorted
     // indices share the existing bounded upload ring; no unbounded emergency allocation.
     struct ImportFenceGuard { InteropRenderer* r;FrameSlot& slot;UINT64 value;bool submitted=false;~ImportFenceGuard(){if(!submitted){if(SUCCEEDED(r->queue->Signal(r->fence,value))){r->lastSignaledValue=value;slot.fenceValue=value;}}} } guard{r,slot,static_cast<UINT64>(frameIndex)+1};
     if(r->uploadOpen){throwJava(env,"Translucent frame cannot overtake pending uploads");return -1;}slot.uploadOffset=0;
-    // GL has finished capturing the current opaque scene and entities into the interop images.
-    if (r->directBridge ? !importTranslucentDepth(r, slot) : !importScene(r)) { throwJava(env, "Translucent scene import failed"); return -1; }
+    const bool intoScene = sceneOffer.color != nullptr;
+    if (intoScene) {
+        setTerrainSceneViews(r, sceneOffer);
+        if (FAILED(r->queue->Wait(sceneOffer.fence, sceneOffer.value))) {
+            throwJava(env, "Translucent scene wait failed");
+            return -1;
+        }
+    } else if (r->directBridge ? !importTranslucentDepth(r, slot) : !importScene(r)) {
+        throwJava(env, "Translucent scene import failed");
+        return -1;
+    }
     env->GetFloatArrayRegion(matrix,0,28,r->viewProjection);
-    std::memcpy(slot.passConstantsMapped+kMaxExtensionPasses*1024,r->geometryConstants,sizeof(r->geometryConstants));
-    auto* list=r->translucentList;if(FAILED(slot.translucent->Reset())||FAILED(list->Reset(slot.translucent,packPipeline(r,2) ? packPipeline(r,2) : r->translucentPipeline))){throwJava(env,"Translucent list reset failed");return -1;}
+    if (env->ExceptionCheck()) return -1;
+    auto* constants = slot.passConstantsMapped + kMaxExtensionPasses * 1024;
+    std::memcpy(constants, r->geometryConstants, sizeof(r->geometryConstants));
+    auto* pipeline = packPipeline(r, 2);
+    if (intoScene) {
+        // The mirrored PS reads this extra float after the pack's normal b2 layout, within the same 1024-byte slot.
+        static_assert(sizeof(r->geometryConstants) + sizeof(float) <= 1024);
+        const float height = static_cast<float>(r->height);
+        std::memcpy(constants + sizeof(r->geometryConstants), &height, sizeof(height));
+        pipeline = r->packFlippedTranslucent[r->packLeanTranslucent ? 1 : 0];
+    }
+    auto* list=r->translucentList;if(FAILED(slot.translucent->Reset())||FAILED(list->Reset(slot.translucent,pipeline ? pipeline : r->translucentPipeline))){throwJava(env,"Translucent list reset failed");return -1;}
     if(r->profiling)list->EndQuery(r->timestampHeap,D3D12_QUERY_TYPE_TIMESTAMP,r->slotIndex*2);
-    if(r->packSceneInputs||r->geometrySettings[1]>0||r->geometrySettings[2]>0||r->materialSettings[3]>0){
+    if(translucentNeedsSceneSnapshot(r)){
         bool needsColor=r->packSceneInputs||r->geometrySettings[1]>0||r->geometrySettings[2]>0;
         if (((needsColor && !r->sceneColor) || !r->sceneDepth) && !waitForTerrainBindings(r, env)) return -1;
         if(needsColor&&!r->sceneColor){
@@ -5030,7 +5512,8 @@ extern "C" JNIEXPORT jint JNICALL Java_com_redondoguibi_direct_NativeDx12_render
         if (!waitForTerrainBindings(r, env)) return -1;
         releaseSceneSnapshots(r);
     }
-    auto rtv=r->rtvHeap->GetCPUDescriptorHandleForHeapStart();auto dsv=r->dsvHeap->GetCPUDescriptorHandleForHeapStart();
+    const auto rtv = (intoScene ? r->sceneTargetRtv : r->rtvHeap)->GetCPUDescriptorHandleForHeapStart();
+    const auto dsv = (intoScene ? r->sceneTargetDsv : r->dsvHeap)->GetCPUDescriptorHandleForHeapStart();
     list->OMSetRenderTargets(1,&rtv,FALSE,&dsv);ID3D12DescriptorHeap* heaps[]={r->srvHeap};list->SetDescriptorHeaps(1,heaps);list->SetGraphicsRootSignature(r->rootSignature);list->SetGraphicsRootDescriptorTable(2,r->srvHeap->GetGPUDescriptorHandleForHeapStart());list->SetGraphicsRootConstantBufferView(3,slot.passConstants->GetGPUVirtualAddress()+kMaxExtensionPasses*1024);list->SetGraphicsRoot32BitConstants(0,28,r->viewProjection,0);list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     D3D12_VIEWPORT viewport={0,0,static_cast<float>(r->width),static_cast<float>(r->height),0,1};D3D12_RECT rect={0,0,static_cast<LONG>(r->width),static_cast<LONG>(r->height)};list->RSSetViewports(1,&viewport);list->RSSetScissorRects(1,&rect);
     auto& sections = r->transparentSections;
@@ -5082,7 +5565,9 @@ extern "C" JNIEXPORT jint JNICALL Java_com_redondoguibi_direct_NativeDx12_render
         float positions[]={static_cast<float>(section->x-cameraX),static_cast<float>(section->y-cameraY),static_cast<float>(section->z-cameraZ),-1};UINT constants[5];std::memcpy(constants,positions,16);constants[4]=r->atlasIndex;list->SetGraphicsRoot32BitConstants(1,5,constants,0);list->DrawIndexedInstanced(static_cast<UINT>(order.size())*6,1,0,0,0);
     }
     if(FAILED(list->Close())){throwJava(env,"Translucent recording failed");return -1;}ID3D12CommandList* lists[]={list};r->queue->ExecuteCommandLists(1,lists);
-    if(r->directBridge?!bridgeEnd(r,slot,true):!copyToInteropTexture(r)){throwJava(env,"Translucent interop copy failed");return -1;}
+    if(!intoScene && (r->directBridge ? !bridgeEnd(r,slot,true) : !copyToInteropTexture(r))){
+        throwJava(env,"Translucent interop copy failed");return -1;
+    }
     if(r->profiling){
         if(FAILED(slot.finish->Reset())||FAILED(r->finishList->Reset(slot.finish,nullptr))){throwJava(env,"Translucent profiling reset failed");return -1;}
         UINT query=r->slotIndex*2;r->finishList->EndQuery(r->timestampHeap,D3D12_QUERY_TYPE_TIMESTAMP,query+1);
@@ -5092,6 +5577,7 @@ extern "C" JNIEXPORT jint JNICALL Java_com_redondoguibi_direct_NativeDx12_render
     }
     UINT64 value=static_cast<UINT64>(frameIndex)+1;
     if(FAILED(r->queue->Signal(r->fence,value))){throwJava(env,"Translucent fence failed");return -1;}
+    if (intoScene) r->sceneTranslucentFence = value;
     r->lastSignaledValue=value;slot.fenceValue=value;slot.timestampValid=r->profiling;slot.drawCount=static_cast<UINT>(sections.size());r->slotIndex=(r->slotIndex+1)%kFramesInFlight;guard.submitted=true;
     return 0;
 }
@@ -5122,9 +5608,10 @@ static jint renderWorld(JNIEnv* env, jfloatArray uniforms, jlong frameIndex, boo
     struct WorldFenceGuard{InteropRenderer* r;FrameSlot& slot;UINT64 value;bool submitted=false;~WorldFenceGuard(){if(!submitted&&SUCCEEDED(r->queue->Signal(r->fence,value))){r->lastSignaledValue=value;slot.fenceValue=value;}}} guard{r,slot,static_cast<UINT64>(frameIndex)+1};
     float values[kMaxWorldPasses*kPassUniformFloatCount]={};env->GetFloatArrayRegion(uniforms,0,env->GetArrayLength(uniforms),values);if(env->ExceptionCheck())return -1;
     // Optional GPU timing: before the scene import, at the first pass and after the output copy.
-    const UINT worldQuery=r->slotIndex*3;
+    const UINT worldTimerIndex=r->worldTimerNext;
+    const UINT worldQuery=worldTimerIndex*3;
     ID3D12QueryHeap* worldTimer=r->profiling&&r->worldTimestampHeap?r->worldTimestampHeap:nullptr;
-    r->worldTimestampValid[r->slotIndex]=false;
+    r->worldTimestampValid[worldTimerIndex]=false;
     if(worldTimer){
         if(FAILED(slot.finish->Reset())||FAILED(r->finishList->Reset(slot.finish,nullptr))){throwJava(env,"World profiling reset failed");return -1;}
         r->finishList->EndQuery(worldTimer,D3D12_QUERY_TYPE_TIMESTAMP,worldQuery);
@@ -5135,8 +5622,10 @@ static jint renderWorld(JNIEnv* env, jfloatArray uniforms, jlong frameIndex, boo
     if (r->directBridge) releaseBridgeInterop(r);
     else if (!importScene(r)) { throwJava(env, "World scene import failed"); return -1; }
     ID3D12Resource* output = nullptr;
+    r->lastWorldWroteScene = false;
     bool recorded = recordWorldGraph(r, slot, static_cast<UINT64>(frameIndex), values, worldTimer, worldQuery,
             r->directBridge, forwardColor ? &output : nullptr);
+    r->offeredScene = nullptr; // one world frame only
     if(!recorded){throwJava(env,"World pass recording failed");return -1;}
     ID3D12CommandList* lists[]={r->extensionList};r->queue->ExecuteCommandLists(1,lists);
     // World passes only sample depth. interopDepth still contains the scene depth imported above.
@@ -5147,7 +5636,8 @@ static jint renderWorld(JNIEnv* env, jfloatArray uniforms, jlong frameIndex, boo
     r->lastSignaledValue=value;slot.fenceValue=value;slot.timestampValid=false;
     r->graph.backendColor = output;
     r->graph.backendColorFence = value;
-    if(worldTimer){r->worldTimestampValid[r->slotIndex]=true;r->worldTimestampFence[r->slotIndex]=value;}
+    r->sceneWrittenFence = r->lastWorldWroteScene ? value : 0;
+    if(worldTimer){r->worldTimestampValid[worldTimerIndex]=true;r->worldTimestampFence[worldTimerIndex]=value;r->worldTimerNext=(worldTimerIndex+1)%kWorldTimers;}
     r->slotIndex=(r->slotIndex+1)%kFramesInFlight;guard.submitted=true;
     return 0;
 }
@@ -5168,7 +5658,7 @@ extern "C" JNIEXPORT jdoubleArray JNICALL Java_com_redondoguibi_direct_NativeDx1
     const UINT64 completed=r->fence->GetCompletedValue();
     if(completed==kFenceError)return nullptr;
     int best=-1;
-    for(UINT i=0;i<kFramesInFlight;i++)
+    for(UINT i=0;i<kWorldTimers;i++)
         if(r->worldTimestampValid[i]&&r->worldTimestampFence[i]<=completed&&(best<0||r->worldTimestampFence[i]>r->worldTimestampFence[best]))best=static_cast<int>(i);
     if(best<0)return nullptr;
     const UINT query=static_cast<UINT>(best)*3;
@@ -5220,13 +5710,76 @@ bool directTerrainHandOff(ID3D12Fence* fence, UINT64 value) {
     return SUCCEEDED(r->queue->Signal(fence, value));
 }
 
-void directTerrainBackendOnly(bool enabled) { g_backendOnly = enabled; }
+void directTerrainBackendOnly(bool enabled) {
+    g_backendOnly = enabled;
+    if (!enabled) g_translucentSceneOffer = {};
+}
+
+void directOfferTerrainScene(ID3D12Resource* color, ID3D12Resource* depth, ID3D12Fence* fence, UINT64 value) {
+    g_terrainSceneOffer = {color, depth, fence, value};
+}
+
+bool directTerrainWroteScene(UINT64 readyValue) {
+    auto* r = g_interopRenderer;
+    return r && readyValue != 0 && r->sceneTerrainFence == readyValue;
+}
+
+bool directCanRenderTranslucentIntoScene() {
+    auto* r = g_interopRenderer;
+    // At even heights, mirroring preserves the row pairs used by the atlas sampler's implicit gradients.
+    return r && r->nativeOnly && g_backendOnly && r->height % 2 == 0
+            && r->packFlippedTranslucent[r->packLeanTranslucent ? 1 : 0]
+            && !translucentNeedsSceneSnapshot(r) && ensureTerrainSceneViews(r);
+}
+
+void directOfferTranslucentScene(ID3D12Resource* color, ID3D12Resource* depth, ID3D12Fence* fence, UINT64 value) {
+    g_translucentSceneOffer = {color, depth, fence, value};
+}
+
+bool directTranslucentWroteScene(UINT64 readyValue) {
+    auto* r = g_interopRenderer;
+    return r && readyValue != 0 && r->sceneTranslucentFence == readyValue;
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_com_redondoguibi_direct_NativeDx12_terrainSceneStatus(JNIEnv* env, jclass) {
+    return env->NewStringUTF(g_terrainSceneStatus.c_str());
+}
+
+// Applies to the next initializeInteropCached: false creates the renderer without D3D11On12 (DX12 alone presents).
+extern "C" JNIEXPORT void JNICALL Java_com_redondoguibi_direct_NativeDx12_setOpenGlBridge(JNIEnv*, jclass, jboolean enabled) {
+    g_openGlBridgeRequested = enabled == JNI_TRUE;
+}
+extern "C" JNIEXPORT void JNICALL Java_com_redondoguibi_direct_NativeDx12_setExactWorldScene(JNIEnv*, jclass, jboolean exact) {
+    g_exactWorldScene = exact == JNI_TRUE;
+}
+// True when the current renderer was created without D3D11On12.
+extern "C" JNIEXPORT jboolean JNICALL Java_com_redondoguibi_direct_NativeDx12_interopNativeOnly(JNIEnv*, jclass) {
+    return g_interopRenderer && g_interopRenderer->nativeOnly ? JNI_TRUE : JNI_FALSE;
+}
+
+void directOfferWorldScene(ID3D12Resource* color, D3D12_RESOURCE_STATES state) {
+    auto* r = g_interopRenderer;
+    if (!r) return;
+    r->offeredScene = color;
+    r->offeredSceneState = state;
+}
+
+bool directWorldWroteScene(UINT64 readyValue) {
+    auto* r = g_interopRenderer;
+    return r && readyValue != 0 && r->sceneWrittenFence == readyValue;
+}
+
+// "direct", "direct (custom vertex)" or "copy (reason)" for the last world pass on DX12 alone; empty before the first try.
+extern "C" JNIEXPORT jstring JNICALL Java_com_redondoguibi_direct_NativeDx12_worldSceneStatus(JNIEnv* env, jclass) {
+    auto* r = g_interopRenderer;
+    return env->NewStringUTF(r ? r->flippedStatus.c_str() : "");
+}
 
 // World output for OpenGL (hybrid): acquired by D3D11On12 for WGL registration; 0 when unavailable.
 extern "C" JNIEXPORT jlong JNICALL Java_com_redondoguibi_direct_NativeDx12_acquireWorldOutputTarget(JNIEnv* env, jclass) {
     auto* r = g_interopRenderer;
     if (!r) { throwJava(env, "Interop not initialized"); return 0; }
-    if (!r->wrappedWorldOutput || !r->directBridge) return 0;
+    if (!r->d3d11On12 || !r->wrappedWorldOutput || !r->directBridge) return 0;
     if (!r->worldOutputAcquired) {
         r->d3d11On12->AcquireWrappedResources(&r->wrappedWorldOutput, 1);
         r->d3d11Context->Flush();
@@ -5239,4 +5792,73 @@ extern "C" JNIEXPORT void JNICALL Java_com_redondoguibi_direct_NativeDx12_setWor
 }
 extern "C" JNIEXPORT jboolean JNICALL Java_com_redondoguibi_direct_NativeDx12_worldOutputUsed(JNIEnv*, jclass) {
     return g_interopRenderer && g_interopRenderer->worldOutputUsed ? JNI_TRUE : JNI_FALSE;
+}
+
+// Test support: copies the renderer's color (RGBA8, top-down rows) and depth (R32F) into tightly packed buffers after
+// the last submitted frame. Works without OpenGL, so it also checks the renderer created without D3D11On12.
+extern "C" JNIEXPORT jboolean JNICALL Java_com_redondoguibi_direct_NativeDx12_readInteropTargets(JNIEnv* env, jclass,
+        jobject colorOut, jobject depthOut) {
+    auto* r = g_interopRenderer;
+    if (!r || !r->colorTarget || !r->depthTarget) { throwJava(env, "Interop not initialized"); return JNI_FALSE; }
+    const UINT64 needed = static_cast<UINT64>(r->width) * r->height * 4;
+    auto* color = static_cast<uint8_t*>(colorOut ? env->GetDirectBufferAddress(colorOut) : nullptr);
+    auto* depth = static_cast<uint8_t*>(depthOut ? env->GetDirectBufferAddress(depthOut) : nullptr);
+    if (!color || !depth || env->GetDirectBufferCapacity(colorOut) < static_cast<jlong>(needed)
+            || env->GetDirectBufferCapacity(depthOut) < static_cast<jlong>(needed)) {
+        throwJava(env, "readInteropTargets needs two direct buffers of width*height*4 bytes");
+        return JNI_FALSE;
+    }
+    if (!waitFence(r, r->fence, r->lastSignaledValue)) return JNI_FALSE;
+    const UINT pitch = static_cast<UINT>(alignUp(static_cast<UINT64>(r->width) * 4, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+    const UINT64 plane = static_cast<UINT64>(pitch) * r->height;
+    ID3D12Resource* readback = nullptr;
+    ID3D12CommandAllocator* allocator = nullptr;
+    ID3D12GraphicsCommandList* list = nullptr;
+    ID3D12Fence* done = nullptr;
+    bool ok = createBuffer(r, D3D12_HEAP_TYPE_READBACK, plane * 2, D3D12_RESOURCE_STATE_COPY_DEST, &readback)
+            && SUCCEEDED(r->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)))
+            && SUCCEEDED(r->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, nullptr, IID_PPV_ARGS(&list)))
+            && SUCCEEDED(r->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&done)));
+    if (ok) {
+        D3D12_RESOURCE_BARRIER toCopy[] = {
+            transition(r->colorTarget, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            transition(r->depthTarget, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE)};
+        list->ResourceBarrier(2, toCopy);
+        D3D12_TEXTURE_COPY_LOCATION dst = {}, src = {};
+        dst.pResource = readback;
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dst.PlacedFootprint.Footprint = {kColorFormat, r->width, r->height, 1, pitch};
+        src.pResource = r->colorTarget;
+        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        dst.PlacedFootprint.Offset = plane;
+        dst.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R32_TYPELESS;
+        src.pResource = r->depthTarget;
+        list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        for (auto& barrier : toCopy) std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+        list->ResourceBarrier(2, toCopy);
+        ok = SUCCEEDED(list->Close());
+    }
+    if (ok) {
+        ID3D12CommandList* lists[] = {list};
+        r->queue->ExecuteCommandLists(1, lists);
+        ok = SUCCEEDED(r->queue->Signal(done, 1)) && waitFence(r, done, 1);
+    }
+    void* mapped = nullptr;
+    const D3D12_RANGE range = {0, static_cast<SIZE_T>(plane * 2)};
+    if (ok && SUCCEEDED(readback->Map(0, &range, &mapped))) {
+        for (UINT y = 0; y < r->height; ++y) {
+            std::memcpy(color + static_cast<size_t>(y) * r->width * 4, static_cast<uint8_t*>(mapped) + static_cast<size_t>(y) * pitch, r->width * 4);
+            std::memcpy(depth + static_cast<size_t>(y) * r->width * 4, static_cast<uint8_t*>(mapped) + plane + static_cast<size_t>(y) * pitch, r->width * 4);
+        }
+        const D3D12_RANGE none = {0, 0};
+        readback->Unmap(0, &none);
+    } else {
+        ok = false;
+    }
+    release(done);
+    release(list);
+    release(allocator);
+    release(readback);
+    return ok ? JNI_TRUE : JNI_FALSE;
 }

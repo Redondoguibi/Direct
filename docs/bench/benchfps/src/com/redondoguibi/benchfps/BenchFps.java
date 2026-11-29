@@ -9,26 +9,76 @@ import java.util.Arrays;
 import java.util.Locale;
 
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.world.level.GameType;
+import net.minecraft.world.phys.Vec3;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.fml.common.Mod;
+import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.client.event.RenderFrameEvent;
 import net.neoforged.neoforge.common.NeoForge;
 
 /**
  * Benchmark-only frame logger, identical for every renderer stack (Direct, Sodium/Iris, vanilla). Not shipped.
  * Counts frames only while a world is shown without a screen, and writes one CSV row per 60 s window to
- * logs/bench-fps.csv: frames, FPS (frames / wall time) and frame-time percentiles.
+ * logs/bench-fps.csv: frames, FPS (frames / wall time), frame-time percentiles, the slowest frame, frames over 50 ms
+ * and the camera route.
+ *
+ * <p>{@code -Dbenchfps.route=explore} flies the player (spectator, singleplayer) in a straight line so new chunks keep
+ * loading: {@code benchfps.speed} blocks per second (default 11, creative sprint-flying), heading {@code benchfps.yaw}
+ * degrees (default -90, towards +X), at height {@code benchfps.y} (default the start height), pitch
+ * {@code benchfps.pitch} (default 15, slightly down). The path is a function of the client tick count from the first
+ * in-world tick, so every renderer stack sees the same positions in the same order.
  */
 @Mod("benchfps")
 public final class BenchFps {
     private static final long WINDOW_NANOS = 60_000_000_000L;
+    private static final String ROUTE = System.getProperty("benchfps.route", "static");
+    private static final boolean EXPLORE = ROUTE.equals("explore");
+    private static final double SPEED = Double.parseDouble(System.getProperty("benchfps.speed", "11"));
+    private static final float YAW = Float.parseFloat(System.getProperty("benchfps.yaw", "-90"));
+    private static final float PITCH = Float.parseFloat(System.getProperty("benchfps.pitch", "15"));
     private final long[] samples = new long[1 << 16];
     private int count;
     private long previous;
     private long windowStart;
+    private long routeTicks = -1;
+    private double startX, startY, startZ;
 
     public BenchFps(IEventBus modBus) {
         NeoForge.EVENT_BUS.addListener(this::frame);
+        if (EXPLORE) NeoForge.EVENT_BUS.addListener(this::tick);
+    }
+
+    private void tick(ClientTickEvent.Post event) {
+        Minecraft minecraft = Minecraft.getInstance();
+        LocalPlayer player = minecraft.player;
+        if (player == null || minecraft.level == null || minecraft.getSingleplayerServer() == null) {
+            routeTicks = -1;
+            return;
+        }
+        if (routeTicks < 0) {
+            startX = player.getX();
+            startY = Double.parseDouble(System.getProperty("benchfps.y", Double.toString(player.getY())));
+            startZ = player.getZ();
+            var server = minecraft.getSingleplayerServer();
+            var id = player.getUUID();
+            server.execute(() -> {
+                var serverPlayer = server.getPlayerList().getPlayer(id);
+                if (serverPlayer != null) serverPlayer.setGameMode(GameType.SPECTATOR);
+            });
+            routeTicks = 0;
+        }
+        if (minecraft.screen != null || minecraft.getOverlay() != null) return; // paused with the counter
+        double distance = routeTicks++ * SPEED / 20.0, radians = Math.toRadians(YAW);
+        // Set after the player's own tick: the frame interpolates from its tick-start position to this one.
+        player.setDeltaMovement(Vec3.ZERO);
+        player.setPos(startX - Math.sin(radians) * distance, startY, startZ + Math.cos(radians) * distance);
+        player.setYRot(YAW);
+        player.setXRot(PITCH);
+        player.yRotO = YAW;
+        player.xRotO = PITCH;
+        player.setYHeadRot(YAW);
     }
 
     private void frame(RenderFrameEvent.Post event) {
@@ -53,14 +103,21 @@ public final class BenchFps {
         long[] sorted = Arrays.copyOf(samples, count);
         Arrays.sort(sorted);
         double fps = count * 1e9 / elapsed;
-        String row = String.format(Locale.ROOT, "%s,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d%n", java.time.Instant.now(), count, fps,
+        int over50 = 0;
+        for (int i = sorted.length - 1; i >= 0 && sorted[i] > 50_000_000L; i--) over50++;
+        var player = minecraft.player;
+        String row = String.format(Locale.ROOT, "%s,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%.3f,%.3f,%d,%s,%.0f,%.0f%n",
+                java.time.Instant.now(), count, fps,
                 elapsed / 1e6 / Math.max(1, count), percentile(sorted, 0.50), percentile(sorted, 0.95), percentile(sorted, 0.99),
-                minecraft.getWindow().getWidth(), minecraft.options.getEffectiveRenderDistance());
+                minecraft.getWindow().getWidth(), minecraft.options.getEffectiveRenderDistance(),
+                percentile(sorted, 0.999), sorted.length == 0 ? 0 : sorted[sorted.length - 1] / 1e6, over50, ROUTE,
+                player == null ? 0 : player.getX(), player == null ? 0 : player.getZ());
         try {
             Path file = minecraft.gameDirectory.toPath().resolve("logs").resolve("bench-fps.csv");
             Files.createDirectories(file.getParent());
             if (!Files.exists(file))
-                Files.writeString(file, "utc,frames,fps,meanMs,p50Ms,p95Ms,p99Ms,width,renderDistance\n", StandardCharsets.UTF_8);
+                Files.writeString(file, "utc,frames,fps,meanMs,p50Ms,p95Ms,p99Ms,width,renderDistance,p999Ms,maxMs,over50,route,x,z\n",
+                        StandardCharsets.UTF_8);
             Files.writeString(file, row, StandardCharsets.UTF_8, StandardOpenOption.APPEND);
         } catch (IOException ignored) {
             // A benchmark row lost to IO is visible as a missing line; never disturb the game.

@@ -6,9 +6,9 @@ public final class ClientConfig {
     private static final ModConfigSpec.Builder BUILDER = new ModConfigSpec.Builder();
 
     public static final ModConfigSpec.BooleanValue ENABLE_DX12 = BUILDER
-            .comment("Enable DirectX 12 terrain rendering (replacement is experimental).",
+            .comment("Enable DirectX 12 terrain rendering (on by default; replacement is experimental).",
                     "If native initialization or OpenGL interop is unavailable, vanilla rendering stays active.")
-            .define("enableDx12Preview", false);
+            .define("enableDx12Preview", true);
 
     public static final ModConfigSpec.BooleanValue COMPRESS_BLOCK_ATLAS = BUILDER
             .comment("Compress the DX12 block atlas to BC7 on load (less GPU memory bandwidth).",
@@ -134,6 +134,17 @@ public final class ClientConfig {
     public static final ModConfigSpec.BooleanValue PROFILE_RENDERER = BUILDER
             .comment("Record optional CPU/GPU costs, FPS and recent frame-time percentiles every 60 seconds.","Appends logs/direct-performance.csv; bounded 16384-sample window, no per-frame disk writes.")
             .define("profileRenderer", false);
+
+    public static final ModConfigSpec.BooleanValue SHADOW_CASTER_CULLING = BUILDER
+            .comment("Skip terrain sections from the shadow pass when they lie outside the shadow map or cannot shadow",
+                    "anything the camera sees (exact: the shadow image is unchanged).")
+            .define("shadowCasterCulling", true);
+
+    public static final ModConfigSpec.BooleanValue DX12_WITHOUT_SHADERS = BUILDER
+            .comment("Keep drawing the terrain in DX12 while no shader pack, extension pass or terrain effect uses it.",
+                    "Off (default): OpenGL draws the world then, which is faster; terrain meshes stay prepared, so DX12",
+                    "takes over again on the first frame a pack needs it.")
+            .define("dx12TerrainWithoutShaders", false);
 
     public static final ModConfigSpec SPEC = BUILDER.build();
 

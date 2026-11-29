@@ -94,6 +94,14 @@ vanilla. Falta de espaço no ring é diagnosticada e mantém apenas essa camada 
 falhas de dispositivo/interop encerram o backend e preservam o fallback vanilla.
 O preflight verifica o orçamento antes da captura GL. Não aloca ring ilimitado para ordenar.
 
+Packs HLSL podem colocar `// direct:translucency-into-scene` em uma linha própria do
+shader de geometria para permitir o desenho direto na cena no modo Só DX12. O pack
+deve aceitar o raster espelhado e a variação de cobertura em bordas de triângulos.
+O Direct restaura o Y lógico de `SV_Position` antes de chamar `packTranslucent`.
+Use apenas com shaders que não dependem do sinal das derivadas verticais e que
+dispensam os snapshots de cor e profundidade. Alturas ímpares, alvos incompatíveis
+e efeitos que leem a cena usam o caminho com transferências.
+
 ## Passes HLSL externos, compatíveis com API 1.2
 
 - t0: cor anterior; t1: profundidade ORIGINAL do terreno opaco/recortado em todos os passes.

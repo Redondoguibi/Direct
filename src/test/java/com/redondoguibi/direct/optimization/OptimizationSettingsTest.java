@@ -80,4 +80,25 @@ class OptimizationSettingsTest {
             assertNotNull(Class.forName("com.redondoguibi.direct.optimization.mixin." + mixin, false, getClass().getClassLoader()), mixin);
         }
     }
+
+    @Test
+    void conflictsAndSharedMixins() {
+        var flywheel = OptimizationSettings.resolve(new Properties(), "flywheel"::equals);
+        assertFalse(flywheel.enabled(OptimizationSettings.Feature.ANIMATE_VISIBLE_TEXTURES));
+        assertTrue(flywheel.decision(OptimizationSettings.Feature.ANIMATE_VISIBLE_TEXTURES).reason().contains("incompatible"));
+        assertTrue(flywheel.enabled(OptimizationSettings.Feature.ENTITY_SECTION_CULLING));
+        // The section stamp belongs to entity culling and to animation tracking: either one keeps it.
+        assertTrue(flywheel.allowsMixin("RenderSectionVisibilityMixin"));
+        assertFalse(flywheel.allowsMixin("SpriteTickerMixin"));
+        Properties off = new Properties();
+        off.setProperty("sodium.entity_culling", "false");
+        var noCulling = OptimizationSettings.resolve(off, "flywheel"::equals);
+        assertFalse(noCulling.allowsMixin("RenderSectionVisibilityMixin"));
+        assertFalse(noCulling.allowsMixin("LevelRendererEntityCullingMixin"));
+        var sodium = OptimizationSettings.resolve(new Properties(), "sodium"::equals);
+        assertFalse(sodium.enabled(OptimizationSettings.Feature.ANIMATE_VISIBLE_TEXTURES));
+        assertTrue(sodium.decision(OptimizationSettings.Feature.ANIMATE_VISIBLE_TEXTURES).reason().contains("already provided"));
+        assertFalse(OptimizationSettings.resolve(new Properties(), "entity_model_features"::equals)
+                .enabled(OptimizationSettings.Feature.MODEL_PART_LOOKUPS));
+    }
 }

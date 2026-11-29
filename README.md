@@ -2,6 +2,55 @@
 
 Direct is a Windows x86-64 native Direct3D 12 terrain renderer and render-pass extension platform for Minecraft Java 1.21.1 / NeoForge 21.1. It is not a shader-pack loader and does not provide Iris compatibility. HLSL shaders and shader-pack UX belong in separate mods that depend on Direct's public Java API.
 
+## DX12 alone hands the window to OpenGL while nothing uses DX12
+
+DX12 alone became the default after being measured only with shader packs. Without a pack it was much slower than the hybrid mode: every Minecraft draw was mirrored through JNI and recorded again in D3D12, and the CPU limited the frame. Now, in DX12 alone, OpenGL draws and presents the frame with Direct's OpenGL terrain until a shader pack, extension pass or DX12 effect is in use. DX12 takes over from the frame after the first request and keeps presenting for the rest of the session. The switch is one way: in a visible-window test on the UHD 630, once a DXGI swap chain had presented on the window, OpenGL's frames no longer reached it, even after the swap chain was released. The backend keeps mirroring textures, framebuffers and meshes while OpenGL presents, so the switch restarts nothing, and the terrain renderer stays without D3D11On12. `-Ddirect.dx12.glWhenIdle=false` makes DX12 present from the start.
+
+The visible-section ownership of the DX12 terrain also no longer costs up to three `RenderSection.getBuffer` map lookups per section and a set lookup per section and layer in vanilla's traversal. Each section carries a frame stamp and a layer mask instead. With DX12 forced to present without a pack, the CPU time per frame went from 4.97–4.99 to 4.38–4.52 ms in two alternating rounds. FPS stayed within run-to-run variation (163–171 before, 165–173 after), because the GPU then limits more of the frame on the UHD 630.
+
+Benchmark harness, UHD 630, 1080p, distance 12, DX12 alone from the config file; previous build against this one, alternating runs in one session (windows 2 and 3):
+
+| Case | Before | After |
+| --- | ---: | ---: |
+| No shader pack | 154 / 149, 167 / 172 FPS | 224 / 236, 255 / 252 FPS |
+| Raydiance + Lus | 88 / 86 FPS (clean round) | 85 / 85 FPS |
+
+Without a pack, FPS is about 50% higher and p95 drops from about 10.5 to 6.5 ms, the same range as the hybrid mode. With Lus nothing changes: DX12 takes over when the world loads.
+
+See [design, switching rules and measurements](docs/opengl-quando-dx12-ocioso.md).
+
+## DX12 alone by default, terrain drawn straight into the scene
+
+DX12 alone (the whole frame drawn and presented by DX12) is now the default backend, and DX12 terrain is on for new configurations. `dx12.only=false` in `config/direct-backend.properties`, or the panel, selects the hybrid mode. In DX12 alone, the opaque and cutout terrain is drawn straight into the backend's scene with mirrored rows, which removes the full-screen terrain composite. The last world pass also draws into the scene at odd window heights. In the benchmark harness (Lus, UHD 630, 1920×1061) one run each gave 89.9 FPS against 68.1 for the previous paths, and the captured image matched in 99.2–99.7% of pixels; the differences were in animated water. `-Ddirect.dx12.terrainIntoScene=false` and `-Ddirect.dx12.exactWorldScene=true` restore the old paths. See [design, conditions and measurements](docs/terreno-direto-na-cena.md).
+
+## DX12 alone without D3D11On12
+
+In the DX12-only backend (**Backend: DX12 only**), the terrain renderer is now created without D3D11On12 or any OpenGL sharing. The DX12 backend already read its images directly. The process no longer loads `d3d11.dll` (delay-loaded, hybrid mode only), and the OpenGL driver no longer needs `WGL_NV_DX_interop2` for this mode. If DXGI presentation fails, the renderer restarts in the hybrid mode with D3D11On12, as before. The hybrid mode is unchanged. In the benchmark harness (Lus, UHD 630, 1080p) FPS is unchanged: about 73–77 with or without the bridge. See [design, fallback test and measurements](docs/so-dx12-sem-d3d11on12.md).
+
+## Without shaders: OpenGL terrain and DX12 idle
+
+Without a shader pack, the DX12 terrain only cost time (an OpenGL composite and a wait at each hand-off): Direct ran at 45–67 FPS against Sodium's 315 in the benchmark harness. Two changes fix that:
+
+- **DX12 idles without a consumer.** With DX12 enabled, the terrain is only drawn in DX12 when a pack, an extension pass or a terrain effect uses it. Otherwise OpenGL draws the world, and meshes stay prepared, so a pack turned on later is drawn in DX12 from its first frame. **Advanced > DX12 terrain without shaders** keeps the old behaviour.
+- **Direct's OpenGL terrain** (`direct.gl_terrain` in `config/direct-optimizations.properties`, skipped when Sodium or Embeddium is installed). Whenever DX12 terrain is not in use, solid and cutout blocks are drawn in a way modelled on Sodium's chunk renderer:
+  - 20-byte vertices in one buffer;
+  - quads grouped by facing, so back-facing groups are never submitted;
+  - one multi-draw per layer;
+  - the exact vanilla shaders.
+
+  The image matches vanilla pixel for pixel in a GL test. The path turns itself off when a resource pack replaces the terrain shaders.
+
+Harness results: UHD 630, 1080p, distance 12, alternating runs, no VSync.
+
+| Configuration | FPS | p95 | p99 |
+| --- | ---: | ---: | ---: |
+| Direct, OpenGL terrain | 325 | 5.1 ms | 6.2 ms |
+| Direct, DX12 enabled, no pack | 320 | 5.1 ms | 6.1 ms |
+| Sodium alone | 327 | 6.1 ms | 8.5 ms |
+| Direct before, vanilla terrain | 282 | 5.3 ms | 5.9 ms |
+
+Average FPS is a tie with Sodium (−0.6% to +1.3% across rounds), with clearly lower frame-time spikes. One scene and one machine; see [diagnosis, decisions, Intel driver issue and validation](docs/terreno-gl.md).
+
 ## Rendering changes in 1.9.1
 
 When a world shader follows DX12 translucency, Direct can keep the shared color and depth textures locked through the next scene capture. In mixed terrain layers, Minecraft skips the buffer bind and chunk-offset upload for geometry already composited by DX12. When the terrain arena fills, failed uploads count toward the frame budget, and Direct checks whether a rejected mesh can fit before asking Minecraft to rebuild it. In the development client with a fixed Solaris scene (1920×1080, hidden window, no VSync), 1.9.1 ran at 18.4–19.4 FPS against 16.8–17.6 for 1.9.0 before and after it, and world capture dropped from about 5.4 to 3.1 ms. With a full 64 MiB arena at distance 24 (one old/new pair), it went from 20.7 to 23.9 FPS and arena rejections stopped growing. These are not certified in-game FPS gains. See [measurements, rejected alternative and validation](docs/desempenho-1.9.1.md).
@@ -33,6 +82,16 @@ Opaque and cutout quads are also grouped by exact facing in the native backend, 
 
 Direct 1.7.4 also ships general game optimizations modelled on Lithium, ModernFix and FerriteCore (1.21.1): uncached biome temperatures, identity maps for entity-section lookups and tracker sets, lower background-thread priority, shared block-state arrays and empty neighbour tables, and multipart model deduplication. They are independent of the terrain renderer, switched in `config/direct-optimizations.properties`, and each one is skipped when its source mod (or a port) is installed. Captured chunk meshes are now converted to Direct's vertex format in C++ (byte-identical to the Java converter, about 1.5–1.7× faster in a synthetic benchmark). See [details, exclusions and validation](docs/otimizacoes-jogo-1.7.4.md); mixin application in the full modpack still needs in-game confirmation.
 
+Six client-side CPU optimizations follow a source-level study of the main 1.21.1 NeoForge performance mods ([research](docs/pesquisa-mods-otimizacao-1.21.1-neoforge.md)), in the same switchable system:
+- entity culling against the visible chunk sections (Sodium);
+- a solid-neighbour shortcut in block face culling during meshing (Sodium);
+- flat inventory items without their invisible edge quads (ModernFix, exact variant);
+- cached bone and part lookups for animated mob models (Embeddium);
+- animated block textures that upload only while seen on screen (Sodium, with wider detection);
+- an exact angle mask in the chunk visibility search (Sodium, conservative variant).
+
+Each is also skipped when a known incompatible mod is installed. See [implementation and measurements](docs/otimizacoes-cpu-render.md).
+
 ## Terrain CPU work in 1.7.3
 
 Unchanged terrain views reuse their native visibility selection before section lookups and transforms. Mesh and selection changes invalidate that snapshot explicitly. Java collects ownership for visible sections under one mesh-store lock and reuses selection buffers. Resolution, render distance, shaders and GPU synchronization remain unchanged. See [implementation notes](docs/terrain-1.7.3.md); these CPU changes do not establish an in-game FPS gain.
@@ -47,7 +106,7 @@ Time-budgeted section uploads, primitive ownership maps, cached shadow selection
 
 ## Start playing
 
-Open **Mods > Direct > Config**, press **F7** in a world, or use **`/direct menu`**. Choose **Renderer: Direct DX12**, then **Save and apply**. The dashboard is translated into English and Brazilian Portuguese. The key binding can be changed in Minecraft Controls. Existing configuration keys and values are preserved; fresh installations still start in vanilla mode.
+Open **Mods > Direct > Config**, press **F7** in a world, or use **`/direct menu`**. Choose **Renderer: Direct DX12**, then **Save and apply**. The dashboard is translated into English and Brazilian Portuguese. The key binding can be changed in Minecraft Controls. Existing configuration keys and values are preserved; fresh installations start with DX12 terrain and the DX12-only backend.
 
 The dashboard provides Balanced, Lower memory and Compatibility profiles, resource budgets, advanced controls, a scrollable guide and copyable diagnostics. Edits stay in a local draft until saved; Cancel/Escape discards them. Renderer changes restart Direct at a client tick boundary, including settings previously requiring a resource reload. HUD/profiling changes do not rebuild the backend. The optional Raydiance button opens its own settings, which save separately.
 
@@ -71,7 +130,7 @@ On a machine with an OpenGL driver, also run `.\gradlew.bat graphicsTest`. This 
 
 `build` compiles the Java mod and native DLL on Windows. The native smoke test creates a D3D12 WARP device, direct queue/list, and fence. `compileJava`, `test`, and `javadoc` can also run on Linux without building the Windows renderer. The Linux CI job runs only those Java checks and does not publish a JAR. The Windows CI job creates the distributable JAR and verifies that it contains `META-INF/native/windows-x86_64/direct_renderer.dll`; a JAR built manually on Linux does not include the Windows backend and must not be used as the DX12 release artifact.
 
-The native DLL links Windows SDK libraries (`d3d11`, `d3d12`, `dxgi`, and `d3dcompiler`). D3D11On12 exposes the native color target to WGL when compatible, retaining a copied-color fallback; depth still uses a copied bridge. Terrain geometry and extension passes are recorded and rendered by native D3D12.
+The native DLL links Windows SDK libraries (`d3d12`, `dxgi`, `d3dcompiler`, and `d3d11`, delay-loaded). In the hybrid mode, D3D11On12 exposes the native color target to WGL when compatible, retaining a copied-color fallback; depth still uses a copied bridge. Terrain geometry and extension passes are recorded and rendered by native D3D12.
 
 ## Renderer and capabilities
 

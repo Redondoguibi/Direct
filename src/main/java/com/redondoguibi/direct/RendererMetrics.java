@@ -4,6 +4,7 @@ package com.redondoguibi.direct;
 public final class RendererMetrics {
     static long gpuNanos;
     static long nativeDraws;
+    static long shadowDraws, shadowCulled;
     static long nativeFrames;
     static long vanillaDraws;
     static long atlasBytes;
@@ -84,13 +85,16 @@ public final class RendererMetrics {
         Direct.LOGGER.info("Direct face culling: enabled={}, submittedOpaqueCutoutIndexFraction={}, visibleIndicesPerNativeFrame={}",
                 ClientConfig.FACE_CULLING.get(),faceVisibleIndices==0?1.0:(double)faceSubmittedIndices/faceVisibleIndices,
                 (double)faceVisibleIndices/Math.max(1,nativeFrames));
+        Direct.LOGGER.info("Direct shadow casters: culling={}, drawsPerFrame={}, culledSectionsPerFrame={}",
+                ClientConfig.SHADOW_CASTER_CULLING.get(), (double) shadowDraws / Math.max(1, frameCount),
+                (double) shadowCulled / Math.max(1, frameCount));
         reset();
         windowStart = now;
     }
 
     private static void reset() {
         frameCount = skippedLayers = vanillaLayers = 0;
-        gpuNanos = nativeDraws = nativeFrames = vanillaDraws = 0;
+        gpuNanos = nativeDraws = nativeFrames = vanillaDraws = shadowDraws = shadowCulled = 0;
         atlasBytes = atlasReadNanos = atlasGlReads = submitNanos = compositeNanos = 0;
         dxWaitNanos=glWaitNanos=uploadNanos=uploadBytes=uploadSections=0;
         gpuArenaBytes=uploadRingBytes=0;

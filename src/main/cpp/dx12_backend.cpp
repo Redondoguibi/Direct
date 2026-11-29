@@ -453,6 +453,13 @@ public:
         Texture* color = colorTarget(target->second.color);
         Texture* depth = writeDepth ? depthTarget(target->second.depth) : nullptr;
         if (!color || (writeDepth && !depth)) return false;
+        if (!copy && directTerrainWroteScene(readyValue)) {
+            // The terrain renderer drew straight into this scene (offerTerrainScene): only wait for it.
+            pendingWaits.push_back({terrain.fence, readyValue});
+            ++terrainComposites;
+            ++terrainIntoScene;
+            return true;
+        }
         D3D12_SAMPLER_DESC pointClamp[kMaxTextures];
         for (auto& desc : pointClamp) desc = samplerDesc(nullptr);
         UINT samplerBase = samplerTable(pointClamp);
@@ -515,6 +522,27 @@ public:
         return true;
     }
     UINT64 terrainCompositeCount() const { return terrainComposites; }
+    UINT64 terrainIntoScene = 0;
+
+    // DX12 alone: submit preceding scene draws, then offer the attachments for terrain to draw into directly.
+    bool offerTerrainScene(int fbo, bool translucent = false) {
+        if (translucent && !directCanRenderTranslucentIntoScene()) return false;
+        DirectTerrainOutput t{};
+        if (!directTerrainOutput(&t)) return false;
+        auto target = framebuffers.find(fbo);
+        if (fbo == 0 || target == framebuffers.end()) return false;
+        Texture* color = colorTarget(target->second.color);
+        Texture* depth = depthTarget(target->second.depth);
+        if (!color || !depth || color->format != DXGI_FORMAT_R8G8B8A8_UNORM || depth->format != DXGI_FORMAT_R32_TYPELESS
+                || color->width != t.width || color->height != t.height || depth->width != t.width || depth->height != t.height)
+            return false;
+        transition(*color, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        transition(*depth, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        submit();
+        if (translucent) directOfferTranslucentScene(color->resource.Get(), depth->resource.Get(), fence.Get(), fenceValue);
+        else directOfferTerrainScene(color->resource.Get(), depth->resource.Get(), fence.Get(), fenceValue);
+        return true;
+    }
 
     // ---- Shader-pack passes on the backend's scene ------------------------------------------------------------
     // exportScene: the scene of framebuffer fbo becomes the pack's input (the terrain renderer's color target and its
@@ -561,6 +589,19 @@ public:
         return true;
     }
 
+    // Before a world frame: the scene color of fbo may receive the last world pass directly (directOfferWorldScene).
+    bool offerWorldScene(int fbo) {
+        DirectTerrainOutput t{};
+        if (!directTerrainOutput(&t)) return false;
+        auto target = framebuffers.find(fbo);
+        if (fbo == 0 || target == framebuffers.end()) return false;
+        Texture* color = colorTarget(target->second.color);
+        if (!color || color->width != t.width || color->height != t.height || color->format != DXGI_FORMAT_R8G8B8A8_UNORM)
+            return false;
+        directOfferWorldScene(color->resource.Get(), color->state);
+        return true;
+    }
+
     bool importScene(int fbo, UINT64 readyValue, bool withDepth) {
         DirectTerrainOutput t{};
         if (!directTerrainOutput(&t) || !t.depthBridge) return false;
@@ -570,6 +611,14 @@ public:
         Texture* depth = withDepth ? depthTarget(target->second.depth) : nullptr;
         if (!color || (withDepth && !depth)) return false;
         pendingWaits.push_back({t.fence, readyValue});
+        if (withDepth && directTranslucentWroteScene(readyValue)) return true;
+        if (!withDepth && directWorldWroteScene(readyValue)) {
+            // The last world pass drew into this scene on the terrain queue, which left it a render target.
+            color->state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            ++sceneImports;
+            ++directSceneImports;
+            return true;
+        }
         ID3D12PipelineState* pso = transferPipeline(withDepth ? Transfer::ImportDepth : Transfer::Import, color->format,
                 DXGI_FORMAT_UNKNOWN, withDepth ? depth->format : DXGI_FORMAT_UNKNOWN);
         transition(*color, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -594,6 +643,7 @@ public:
         return true;
     }
     UINT64 sceneTransfers() const { return sceneExports * 1000000 + sceneImports; }
+    UINT64 directSceneImports = 0;
 
     // Executes everything recorded so far without waiting; recording continues on another allocator. The upload
     // ring and descriptor rings are not reset: the GPU may still read them until the next flush.
@@ -723,12 +773,16 @@ public:
         if (depth) transition(*depth, key.depth[0] ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_DEPTH_READ);
         // The root table always spans t0..t11/s0..s11; slots the program does not use get a null view.
         UINT viewBase = allocateViews(kMaxTextures);
+        D3D12_CPU_DESCRIPTOR_HANDLE sources[kMaxTextures];
         for (UINT i = 0; i < kMaxTextures; ++i) {
             Texture* texture = bound[i];
             if (texture) transition(*texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            device->CopyDescriptorsSimple(1, gpuViewCpu(viewBase + i), cpuView(texture ? texture->cpuView : nullView),
-                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            sources[i] = cpuView(texture ? texture->cpuView : nullView);
         }
+        const auto destination = gpuViewCpu(viewBase);
+        const UINT viewCount = kMaxTextures;
+        device->CopyDescriptors(1, &destination, &viewCount, kMaxTextures, sources, nullptr,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
         D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle{}, dsvHandle{};
         if (color) rtvHandle = rtv(*color);
@@ -776,8 +830,10 @@ public:
         if (oversize) {
             flush();
         } else if (fence->GetCompletedValue() < slotFence[frameSlot]) {
+            double waitStart = cpuNowMs();
             check(fence->SetEventOnCompletion(slotFence[frameSlot], event), "SetEventOnCompletion");
             if (WaitForSingleObject(event, 10000) != WAIT_OBJECT_0) throw std::runtime_error("DX12 backend frame fence timed out");
+            cpuSlotWaitMs += cpuNowMs() - waitStart;
         }
         check(device->GetDeviceRemovedReason(), "device");
         ringOffset = ringBase();
@@ -787,6 +843,13 @@ public:
         listStarted();                // the open list's start timestamp, now in this slot's query range
         (void) ended;
         if (info && pendingMessages.size() < 16384) pendingMessages += debugMessages();
+    }
+
+    // DX12 alone, a frame OpenGL presented (nothing needs DX12): the mirrored uploads run without a CPU wait, and the
+    // next frame slot is taken as after a pipelined present, so the rings never wait for more than the frame before.
+    void idleFrame() {
+        submit();
+        nextFrameSlot();
     }
 
     int present(HWND window, int id, UINT width, UINT height, bool vsync, bool verify, bool pipelined) {
@@ -845,7 +908,9 @@ public:
             // GPU finishes this one. The slot of the frame before must be done before its half of the rings is reused.
             directTerrainBackendOnly(true);
             submit();
+            double presentStart = cpuNowMs();
             check(swapChain->Present(vsync ? 1 : 0, !vsync && chainFlags ? DXGI_PRESENT_ALLOW_TEARING : 0), "Present");
+            cpuPresentMs += cpuNowMs() - presentStart;
             DirectTerrainOutput t{};
             // The terrain renderer's next frame overwrites images this frame's composite and imports read.
             if (directTerrainOutput(&t)) check(t.queue->Wait(fence.Get(), fenceValue), "terrain queue Wait");
@@ -933,7 +998,14 @@ public:
     UINT64 draws() const { return drawCount; }
     // Sum of the GPU durations of the lists completed since the last call, in milliseconds.
     double takeGpuMs() { double out = gpuMs; gpuMs = 0; return out; }
-    void takeCategoryMs(double* out) { for (int i = 0; i < kCategories; ++i) { out[i] = categoryMs[i]; categoryMs[i] = 0; } }
+    // out[0..6]: GPU time per category; out[7]: CPU waiting for a frame slot's fence; out[8]: CPU inside
+    // IDXGISwapChain::Present (pipelined presents); out[9]: GPU span from a frame's first backend list start to its last
+    // list end; out[10]: GPU time between one frame's last backend list end and the next frame's first list start.
+    void takeCategoryMs(double* out) {
+        for (int i = 0; i < kCategories; ++i) { out[i] = categoryMs[i]; categoryMs[i] = 0; }
+        out[7] = cpuSlotWaitMs; out[8] = cpuPresentMs; out[9] = gpuSpanMs; out[10] = gpuBetweenFramesMs;
+        cpuSlotWaitMs = cpuPresentMs = gpuSpanMs = gpuBetweenFramesMs = 0;
+    }
     // Debug layer messages collected at fence waits since the last call.
     std::string takeMessages() { std::string out; out.swap(pendingMessages); return out; }
 
@@ -976,6 +1048,14 @@ private:
     UINT queryNext = 0, queryStart = 0;
     UINT queryLimit() const { return (frameSlot + 1) * kSlotQueries; }
     double gpuMs = 0;
+    double cpuSlotWaitMs = 0, cpuPresentMs = 0, gpuSpanMs = 0, gpuBetweenFramesMs = 0;
+    UINT64 lastFrameGpuEnd = 0; // timestamp ticks of the last list end of the frame collected before
+    static double cpuNowMs() {
+        static const double frequency = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return static_cast<double>(f.QuadPart); }();
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        return static_cast<double>(now.QuadPart) * 1000.0 / frequency;
+    }
 
     // Per-operation GPU time: pairs of timestamps around an operation, tagged with a category.
     enum GpuCategory { kComposite, kExport, kImport, kPresent, kCopy, kClear, kUpload, kCategories };
@@ -1016,9 +1096,19 @@ private:
             D3D12_RANGE range{slot * kSlotQueries * sizeof(UINT64), (slot + 1) * kSlotQueries * sizeof(UINT64)};
             if ((!listBounds[slot].empty() || !categoryPairs[slot].empty())
                     && SUCCEEDED(queryReadback->Map(0, &range, reinterpret_cast<void**>(&times)))) {
+                UINT64 first = UINT64_MAX, last = 0;
                 for (const auto& bounds : listBounds[slot])
-                    if (times[bounds.second] > times[bounds.first])
+                    if (times[bounds.second] > times[bounds.first]) {
                         gpuMs += static_cast<double>(times[bounds.second] - times[bounds.first]) * 1000.0 / timestampFrequency;
+                        first = (std::min)(first, times[bounds.first]);
+                        last = (std::max)(last, times[bounds.second]);
+                    }
+                if (last > first) {
+                    gpuSpanMs += static_cast<double>(last - first) * 1000.0 / timestampFrequency;
+                    if (lastFrameGpuEnd != 0 && first > lastFrameGpuEnd)
+                        gpuBetweenFramesMs += static_cast<double>(first - lastFrameGpuEnd) * 1000.0 / timestampFrequency;
+                    lastFrameGpuEnd = last;
+                }
                 for (const auto& pair : categoryPairs[slot])
                     if (times[pair.first + 1] > times[pair.first])
                         categoryMs[pair.second] += static_cast<double>(times[pair.first + 1] - times[pair.first]) * 1000.0 / timestampFrequency;
@@ -1763,7 +1853,32 @@ BACKEND(destroy) void JNICALL JNI_NAME(destroy)(JNIEnv*, jclass) {
     g_backend.reset();
     directTerrainBackendOnly(false);
 }
+// The DX12-only presentation was given up (Dx12Shadow.presentFallback): the terrain renderer hands its images to
+// OpenGL again, and its world passes draw into the shared output OpenGL presents.
+BACKEND(offerWorldScene) jboolean JNICALL JNI_NAME(offerWorldScene)(JNIEnv* env, jclass, jint fbo) {
+    jboolean done = JNI_FALSE;
+    guarded(env, [&] { done = g_backend->offerWorldScene(fbo) ? JNI_TRUE : JNI_FALSE; });
+    return done;
+}
+BACKEND(offerTerrainScene) jboolean JNICALL JNI_NAME(offerTerrainScene)(JNIEnv* env, jclass, jint fbo) {
+    jboolean done = JNI_FALSE;
+    guarded(env, [&] { done = g_backend->offerTerrainScene(fbo) ? JNI_TRUE : JNI_FALSE; });
+    return done;
+}
+BACKEND(offerTranslucentScene) jboolean JNICALL JNI_NAME(offerTranslucentScene)(JNIEnv* env, jclass, jint fbo) {
+    jboolean done = JNI_FALSE;
+    guarded(env, [&] { done = g_backend->offerTerrainScene(fbo, true) ? JNI_TRUE : JNI_FALSE; });
+    return done;
+}
+BACKEND(terrainIntoScene) jlong JNICALL JNI_NAME(terrainIntoScene)(JNIEnv*, jclass) {
+    return g_backend ? static_cast<jlong>(g_backend->terrainIntoScene) : 0;
+}
+BACKEND(directSceneImports) jlong JNICALL JNI_NAME(directSceneImports)(JNIEnv*, jclass) {
+    return g_backend ? static_cast<jlong>(g_backend->directSceneImports) : 0;
+}
+BACKEND(leaveBackendOnly) void JNICALL JNI_NAME(leaveBackendOnly)(JNIEnv*, jclass) { directTerrainBackendOnly(false); }
 BACKEND(flush) void JNICALL JNI_NAME(flush)(JNIEnv* env, jclass) { guarded(env, [&] { g_backend->flush(); }); }
+BACKEND(idleFrame) void JNICALL JNI_NAME(idleFrame)(JNIEnv* env, jclass) { guarded(env, [&] { g_backend->idleFrame(); }); }
 BACKEND(messages) jstring JNICALL JNI_NAME(messages)(JNIEnv* env, jclass) {
     std::string text = g_backend ? g_backend->takeMessages() : std::string();
     return env->NewStringUTF(text.c_str());
@@ -1772,7 +1887,7 @@ BACKEND(takeGpuMs) jdouble JNICALL JNI_NAME(takeGpuMs)(JNIEnv*, jclass) { return
 BACKEND(takeCategoryMs) void JNICALL JNI_NAME(takeCategoryMs)(JNIEnv* env, jclass, jdoubleArray out) {
     double values[16] = {};
     if (g_backend) g_backend->takeCategoryMs(values);
-    env->SetDoubleArrayRegion(out, 0, (std::min)(env->GetArrayLength(out), 7), values);
+    env->SetDoubleArrayRegion(out, 0, (std::min)(env->GetArrayLength(out), 11), values);
 }
 BACKEND(draws) jlong JNICALL JNI_NAME(draws)(JNIEnv*, jclass) { return g_backend ? static_cast<jlong>(g_backend->draws()) : 0; }
 

@@ -62,6 +62,9 @@ final class DirectDiagnosticsScreen extends Screen {
         text.append("OS: ").append(System.getProperty("os.name")).append(" / ").append(System.getProperty("os.arch")).append('\n');
         text.append("Java: ").append(System.getProperty("java.version")).append('\n');
         text.append("Backend: ").append(caps.backendName()).append("\nAdapter: ").append(caps.adapterName()).append('\n');
+        if (com.redondoguibi.direct.backend.Dx12Mode.active())
+            text.append("Presents: ").append(com.redondoguibi.direct.backend.Dx12Shadow.presenting() ? "DX12"
+                    : com.redondoguibi.direct.backend.Dx12Shadow.glPresents() ? "OpenGL (nothing uses DX12 yet)" : "OpenGL").append('\n');
         text.append("Hardware: ").append(caps.hardwareAdapter()).append(" / WGL: ").append(caps.wglInterop()).append('\n');
         text.append("GPU semaphores: ").append(caps.gpuInteropSemaphores()).append(" / depth input: ").append(caps.depthInput()).append('\n');
         text.append("Raydiance: ").append(ModList.get().getModContainerById("raydiance").map(mod -> mod.getModInfo().getVersion().toString()).orElse("not installed")).append('\n');
