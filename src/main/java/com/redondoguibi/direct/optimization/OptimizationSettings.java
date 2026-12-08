@@ -91,7 +91,27 @@ public final class OptimizationSettings {
                         + " a resource pack replaces the terrain shaders.",
                 List.of("sodium", "embeddium", "rubidium"), "LevelRendererGlTerrainMixin",
                 "SectionCompilerGlTerrainMixin", "VertexBufferGlTerrainMixin", "MeshDataGlTerrainMixin",
-                "CompiledSectionGlTerrainMixin", "RenderSectionGlTerrainMixin");
+                "CompiledSectionGlTerrainMixin", "RenderSectionGlTerrainMixin"),
+        FOG_OCCLUSION("sodium.fog_occlusion", "Sodium performance.useFogOcclusion",
+                "Chunk sections whose every block lies beyond the end of an opaque fog are not drawn: vanilla would paint"
+                        + " them in the fog colour only. Large gain in the Nether, under water and in other close fogs. Only"
+                        + " with the vanilla terrain shaders; off with Raydiance, as Iris turns it off with a shader pack.",
+                List.of("sodium", "embeddium", "rubidium"), List.of("raydiance", "iris", "oculus"),
+                "LevelRendererFogOcclusionMixin"),
+        BATCHED_ENTITIES("iris.batched_entities", "Iris batchedentityrendering (FullyBufferedMultiBufferSource)",
+                "Experimental, off by default. Entities and block entities keep one buffer per render type and draw each"
+                        + " type once (opaque, then decals, then translucent, in the order each model used them) instead of"
+                        + " one draw every time the next model switches texture.",
+                List.of("iris", "oculus", "immediatelyfast"), List.of(), false,
+                "BufferSourceBatchingMixin", "LevelRendererBatchingMixin"),
+        TRANSLUCENT_SORT("sodium.translucent_sort", "Sodium translucency sorting (sort types NONE and STATIC_NORMAL_RELATIVE)",
+                "Chunk sections whose translucent faces all lie on one plane (a sea or lake surface) or on parallel planes"
+                        + " get, when they are built, an order that is right from every camera position, and are never"
+                        + " re-sorted: vanilla re-sorts up to 15 sections per block the camera moves, whatever they hold."
+                        + " Only with the vanilla translucent shader; off with Raydiance, as with Iris (packs may move water).",
+                List.of("sodium", "embeddium", "rubidium"), List.of("raydiance", "iris", "oculus"),
+                "SectionCompilerTranslucentSortMixin", "RenderSectionTranslucentSortMixin", "CompiledSectionSortAccessor",
+                "LevelRendererTranslucentSortMixin");
 
         public final String key;
         public final String inspiration;
@@ -100,21 +120,32 @@ public final class OptimizationSettings {
         /** Mods that rewrite the same structures in an incompatible way. */
         public final List<String> conflictsWith;
         public final List<String> mixins;
+        /** Experimental features stay off until enabled in the file or with {@code -Ddirect.opt.<key>=true}. */
+        public final boolean defaultEnabled;
 
         Feature(String key, String inspiration, String description, List<String> providedBy, String... mixins) {
-            this(key, inspiration, description, providedBy, List.of(), mixins);
+            this(key, inspiration, description, providedBy, List.of(), true, mixins);
         }
 
         Feature(String key, String inspiration, String description, List<String> providedBy,
                 List<String> conflictsWith, String... mixins) {
+            this(key, inspiration, description, providedBy, conflictsWith, true, mixins);
+        }
+
+        Feature(String key, String inspiration, String description, List<String> providedBy,
+                List<String> conflictsWith, boolean defaultEnabled, String... mixins) {
             this.key = key;
             this.inspiration = inspiration;
             this.description = description;
             this.providedBy = providedBy;
             this.conflictsWith = conflictsWith;
+            this.defaultEnabled = defaultEnabled;
             this.mixins = List.of(mixins);
         }
     }
+
+    /** JVM switch that overrides one key of the file for A/B runs, e.g. {@code -Ddirect.opt.sodium.fog_occlusion=false}. */
+    public static final String SYSTEM_PREFIX = "direct.opt.";
 
     /** Why a feature is on or off; {@code null} reason means enabled. */
     public record Decision(boolean enabled, String reason) {}
@@ -129,14 +160,27 @@ public final class OptimizationSettings {
 
     /** Pure decision logic: properties plus a loaded-mod test, no file system. */
     public static OptimizationSettings resolve(Properties properties, Predicate<String> modLoaded) {
-        boolean master = Boolean.parseBoolean(properties.getProperty("enabled", "true").trim());
+        return resolve(properties, modLoaded, key -> null);
+    }
+
+    /**
+     * Same, with {@code systemProperty} answering {@code direct.opt.<key>} (and {@code direct.opt.enabled}) ahead of the
+     * file, so an A/B run needs no edit of the user's configuration.
+     */
+    public static OptimizationSettings resolve(Properties properties, Predicate<String> modLoaded,
+            java.util.function.Function<String, String> systemProperty) {
+        String forcedMaster = systemProperty.apply(SYSTEM_PREFIX + "enabled");
+        boolean master = Boolean.parseBoolean((forcedMaster != null ? forcedMaster : properties.getProperty("enabled", "true")).trim());
         Map<Feature, Decision> decisions = new EnumMap<>(Feature.class);
         for (Feature feature : Feature.values()) {
-            String value = properties.getProperty(feature.key, "true").trim();
+            String forced = systemProperty.apply(SYSTEM_PREFIX + feature.key);
+            String value = (forced != null ? forced : properties.getProperty(feature.key, Boolean.toString(feature.defaultEnabled))).trim();
             if (!master) {
                 decisions.put(feature, new Decision(false, "all Direct optimizations disabled (enabled=false)"));
             } else if (!Boolean.parseBoolean(value)) {
-                decisions.put(feature, new Decision(false, "disabled in " + FILE_NAME));
+                decisions.put(feature, new Decision(false, forced != null ? "disabled with -D" + SYSTEM_PREFIX + feature.key
+                        : feature.defaultEnabled ? "disabled in " + FILE_NAME : "experimental, off by default (enable in "
+                        + FILE_NAME + " or with -D" + SYSTEM_PREFIX + feature.key + "=true)"));
             } else {
                 String provider = feature.providedBy.stream().filter(modLoaded).findFirst().orElse(null);
                 String conflict = feature.conflictsWith.stream().filter(modLoaded).findFirst().orElse(null);
@@ -167,7 +211,7 @@ public final class OptimizationSettings {
         } catch (IOException | RuntimeException ignored) {
             // Defaults (everything on, subject to installed-mod checks) remain in effect.
         }
-        return resolve(properties, modLoaded);
+        return resolve(properties, modLoaded, System::getProperty);
     }
 
     static void writeDefaults(Path file) throws IOException {
@@ -178,7 +222,7 @@ public final class OptimizationSettings {
             writer.write("enabled=true\n");
             for (Feature feature : Feature.values()) {
                 writer.write("\n# " + feature.description + "\n# Inspired by: " + feature.inspiration + "\n");
-                writer.write(feature.key + "=true\n");
+                writer.write(feature.key + "=" + feature.defaultEnabled + "\n");
             }
         }
     }

@@ -19,7 +19,10 @@ class OptimizationSettingsTest {
     @Test
     void everythingIsOnByDefaultAndUnknownMixinsNeverApply() {
         var settings = OptimizationSettings.resolve(new Properties(), id -> false);
-        for (var feature : OptimizationSettings.Feature.values()) assertTrue(settings.enabled(feature), feature.key);
+        for (var feature : OptimizationSettings.Feature.values()) assertEquals(feature.defaultEnabled, settings.enabled(feature), feature.key);
+        // Only the experimental batching starts off.
+        assertFalse(OptimizationSettings.Feature.BATCHED_ENTITIES.defaultEnabled);
+        assertTrue(settings.decision(OptimizationSettings.Feature.BATCHED_ENTITIES).reason().contains("experimental"));
         assertTrue(settings.allowsMixin("SelectorMixin"));
         assertFalse(settings.allowsMixin("SomethingElseMixin"));
     }
@@ -79,6 +82,33 @@ class OptimizationSettingsTest {
         for (String mixin : declared) {
             assertNotNull(Class.forName("com.redondoguibi.direct.optimization.mixin." + mixin, false, getClass().getClassLoader()), mixin);
         }
+    }
+
+    @Test
+    void systemPropertiesOverrideTheFileForAbRuns() {
+        Properties file = new Properties();
+        file.setProperty("sodium.fog_occlusion", "true");
+        file.setProperty("iris.batched_entities", "false");
+        var forced = OptimizationSettings.resolve(file, id -> false, key -> switch (key) {
+            case "direct.opt.sodium.fog_occlusion" -> "false";
+            case "direct.opt.iris.batched_entities" -> "true";
+            default -> null;
+        });
+        assertFalse(forced.enabled(OptimizationSettings.Feature.FOG_OCCLUSION));
+        assertTrue(forced.decision(OptimizationSettings.Feature.FOG_OCCLUSION).reason().contains("-Ddirect.opt.sodium.fog_occlusion"));
+        assertTrue(forced.enabled(OptimizationSettings.Feature.BATCHED_ENTITIES));
+        assertTrue(forced.allowsMixin("BufferSourceBatchingMixin"));
+        // A switch never overrides an installed provider or conflicting mod.
+        var withIris = OptimizationSettings.resolve(file, "iris"::equals, key -> "true");
+        assertFalse(withIris.enabled(OptimizationSettings.Feature.BATCHED_ENTITIES));
+        assertFalse(withIris.enabled(OptimizationSettings.Feature.FOG_OCCLUSION));
+        assertFalse(OptimizationSettings.resolve(file, "raydiance"::equals).enabled(OptimizationSettings.Feature.FOG_OCCLUSION));
+        // Packs may move water vertices: no fixed translucent order with a shader mod either.
+        for (String shaders : new String[] {"raydiance", "iris", "oculus"})
+            assertFalse(OptimizationSettings.resolve(file, shaders::equals).enabled(OptimizationSettings.Feature.TRANSLUCENT_SORT), shaders);
+        // The master switch can be forced off too.
+        var off = OptimizationSettings.resolve(file, id -> false, key -> key.equals("direct.opt.enabled") ? "false" : null);
+        for (var feature : OptimizationSettings.Feature.values()) assertFalse(off.enabled(feature));
     }
 
     @Test

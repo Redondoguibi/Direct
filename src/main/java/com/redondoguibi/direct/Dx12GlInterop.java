@@ -1,5 +1,7 @@
 package com.redondoguibi.direct;
 
+import com.redondoguibi.direct.optimization.FogOcclusion;
+
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.List;
@@ -157,6 +159,26 @@ public final class Dx12GlInterop {
      */
     private static boolean nativeOnly;
     private static final boolean KEEP_D3D11_ON_12 = Boolean.getBoolean("direct.dx12.keepD3D11On12");
+    /**
+     * A/B switch over {@code useExecuteIndirect}: {@code -Ddirect.dx12.executeIndirect=false} records one
+     * DrawIndexedInstanced per face run instead of ExecuteIndirect. Sodium submits terrain with direct multi-draws, and
+     * Direct's own GL path measured indirect draws slowest on Intel UHD 630 (docs/terreno-gl.md); the DX12 terrain was
+     * never measured both ways on that GPU.
+     */
+    private static final String EXECUTE_INDIRECT_OVERRIDE = System.getProperty("direct.dx12.executeIndirect");
+
+    /** Effective ExecuteIndirect choice: the -D switch when present, else the config. */
+    public static boolean useExecuteIndirect() {
+        if (EXECUTE_INDIRECT_OVERRIDE == null) return ClientConfig.USE_EXECUTE_INDIRECT.get();
+        boolean forced = Boolean.parseBoolean(EXECUTE_INDIRECT_OVERRIDE.trim());
+        if (!executeIndirectLogged) {
+            executeIndirectLogged = true;
+            Direct.LOGGER.info("Direct DX12 terrain: ExecuteIndirect {} by -Ddirect.dx12.executeIndirect", forced ? "on" : "off");
+        }
+        return forced;
+    }
+
+    private static boolean executeIndirectLogged;
     private static boolean bridgeRestartLogged;
     private static float[] passUniformScratch = new float[0];
     private static long configuredPassRevision = -1L;
@@ -584,11 +606,17 @@ public final class Dx12GlInterop {
             fallbackSectionIndices = new int[capacity];
         }
         int candidates=0;
+        // Sodium's fog occlusion on the DX12 terrain: a section entirely past the end of an opaque fog would come out
+        // in the fog colour only, so it is neither drawn by DX12 nor handed back to vanilla. Only with Direct's own
+        // terrain shader (no pack, world passes, extension passes or terrain effects that could move or read it).
+        double fogLimit=plainTerrain()?FogOcclusion.dx12TerrainLimit(fogMultiplier()):Double.NaN;
+        boolean fogSphere=FogOcclusion.dx12TerrainSphere();
         for(int i=0;i<sections.size();i++){
             var section=sections.get(i);
             var compiled=section.getCompiled();
             // Most visible sections are air; four layer-set lookups per section cost ~7% of the render thread.
             if(compiled.hasNoRenderableLayers())continue;
+            if(fogLimit==fogLimit&&FogOcclusion.hidesDx12(section.getOrigin(),cameraX,cameraY,cameraZ,fogLimit,fogSphere))continue;
             int mask=compiled instanceof com.redondoguibi.direct.optimization.GlTerrainHolders.Compiled cached
                     ?cached.direct$glLayerMask()
                     :(!compiled.isEmpty(RenderType.solid())?1:0)
@@ -676,6 +704,21 @@ public final class Dx12GlInterop {
     public static boolean needsBackend() {
         if (!ClientConfig.ENABLE_DX12.get() || disabled) return false;
         return terrainUsed();
+    }
+
+    /** Nothing but Direct's own terrain shader reads or moves the DX12 terrain this frame. */
+    private static boolean plainTerrain() {
+        if (!requestedPackGeometry.isEmpty() || !DirectRenderApi.snapshot().isEmpty()) return false;
+        if (worldRequestedNanos != 0 && System.nanoTime() - worldRequestedNanos < 1_000_000_000L) return false;
+        var settings = DirectRenderApi.terrainSettings();
+        return settings.geometry().equals(com.redondoguibi.direct.api.DirectTerrainEffects.NONE)
+                && settings.materials().equals(com.redondoguibi.direct.api.DirectMaterialEffects.NONE);
+    }
+
+    /** The multiplier this frame applies to the fog start and end it sends to the terrain shader. */
+    private static float fogMultiplier() {
+        return Minecraft.getInstance().gameRenderer.getMainCamera().getFluidInCamera()
+                == net.minecraft.world.level.material.FogType.NONE ? DirectRenderApi.shaderFogDistance() : 1;
     }
 
     private static boolean terrainUsed() {
@@ -929,7 +972,7 @@ public final class Dx12GlInterop {
             VIEW_PROJECTION.get(MATRIX);
             float[] fog = RenderSystem.getShaderFogColor();
             System.arraycopy(fog, 0, MATRIX, 16, 4);
-            float fogMultiplier=minecraft.gameRenderer.getMainCamera().getFluidInCamera()==net.minecraft.world.level.material.FogType.NONE?DirectRenderApi.shaderFogDistance():1;
+            float fogMultiplier=fogMultiplier();
             MATRIX[20] = RenderSystem.getShaderFogStart()*fogMultiplier;
             MATRIX[21] = RenderSystem.getShaderFogEnd()*fogMultiplier;
             MATRIX[22] = RenderSystem.getShaderFogShape().getIndex();
@@ -1005,7 +1048,7 @@ public final class Dx12GlInterop {
             long submittedAt = System.nanoTime();
             int renderResult = NativeDx12.renderInterop(MATRIX, cameraX, cameraY, cameraZ,
                     renderDistance, frameIndex,
-                    elapsedSeconds, passUniformScratch, useGpuSync, ClientConfig.USE_EXECUTE_INDIRECT.get());
+                    elapsedSeconds, passUniformScratch, useGpuSync, useExecuteIndirect());
             RendererMetrics.submitNanos += System.nanoTime() - submittedAt;
             if (nativeOnly) {
                 String sceneStatus = NativeDx12.terrainSceneStatus();

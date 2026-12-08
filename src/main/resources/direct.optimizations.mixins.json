@@ -49,7 +49,14 @@
     "ClientChunkStorageBiomeEpochMixin",
     "LevelChunkBiomeEpochMixin",
     "ClientLevelBiomeEpochMixin",
-    "ClientLevelBlockTintMixin"
+    "ClientLevelBlockTintMixin",
+    "LevelRendererFogOcclusionMixin",
+    "BufferSourceBatchingMixin",
+    "LevelRendererBatchingMixin",
+    "SectionCompilerTranslucentSortMixin",
+    "RenderSectionTranslucentSortMixin",
+    "CompiledSectionSortAccessor",
+    "LevelRendererTranslucentSortMixin"
   ],
   "injectors": {
     "defaultRequire": 1

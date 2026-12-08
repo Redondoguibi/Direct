@@ -19,6 +19,9 @@ public final class DirectMixinPlugin implements IMixinConfigPlugin {
         if (mixinClassName.endsWith("GpuProfileMixin") && !Boolean.getBoolean("direct.gpuProfile")) {
             return false;
         }
+        if (mixinClassName.endsWith("LatencyMixin") && !Boolean.getBoolean("direct.sectionLatency")) {
+            return false;
+        }
         if (mixinClassName.endsWith(".PhaseZeroWindowMixin") && !Boolean.getBoolean("direct.phase0.present")) {
             return false;
         }
