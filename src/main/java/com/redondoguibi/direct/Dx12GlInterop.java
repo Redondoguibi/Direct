@@ -157,6 +157,26 @@ public final class Dx12GlInterop {
      */
     private static boolean nativeOnly;
     private static final boolean KEEP_D3D11_ON_12 = Boolean.getBoolean("direct.dx12.keepD3D11On12");
+    /**
+     * A/B switch over {@code useExecuteIndirect}: {@code -Ddirect.dx12.executeIndirect=false} records one
+     * DrawIndexedInstanced per face run instead of ExecuteIndirect. Sodium submits terrain with direct multi-draws, and
+     * Direct's own GL path measured indirect draws slowest on Intel UHD 630 (docs/terreno-gl.md); the DX12 terrain was
+     * never measured both ways on that GPU.
+     */
+    private static final String EXECUTE_INDIRECT_OVERRIDE = System.getProperty("direct.dx12.executeIndirect");
+
+    /** Effective ExecuteIndirect choice: the -D switch when present, else the config. */
+    public static boolean useExecuteIndirect() {
+        if (EXECUTE_INDIRECT_OVERRIDE == null) return ClientConfig.USE_EXECUTE_INDIRECT.get();
+        boolean forced = Boolean.parseBoolean(EXECUTE_INDIRECT_OVERRIDE.trim());
+        if (!executeIndirectLogged) {
+            executeIndirectLogged = true;
+            Direct.LOGGER.info("Direct DX12 terrain: ExecuteIndirect {} by -Ddirect.dx12.executeIndirect", forced ? "on" : "off");
+        }
+        return forced;
+    }
+
+    private static boolean executeIndirectLogged;
     private static boolean bridgeRestartLogged;
     private static float[] passUniformScratch = new float[0];
     private static long configuredPassRevision = -1L;
@@ -1005,7 +1025,7 @@ public final class Dx12GlInterop {
             long submittedAt = System.nanoTime();
             int renderResult = NativeDx12.renderInterop(MATRIX, cameraX, cameraY, cameraZ,
                     renderDistance, frameIndex,
-                    elapsedSeconds, passUniformScratch, useGpuSync, ClientConfig.USE_EXECUTE_INDIRECT.get());
+                    elapsedSeconds, passUniformScratch, useGpuSync, useExecuteIndirect());
             RendererMetrics.submitNanos += System.nanoTime() - submittedAt;
             if (nativeOnly) {
                 String sceneStatus = NativeDx12.terrainSceneStatus();

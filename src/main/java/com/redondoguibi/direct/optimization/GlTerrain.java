@@ -335,7 +335,7 @@ public final class GlTerrain {
         instances.clear();
         int drawCount = 0, slots = 0;
         boolean leftovers = false;
-        collectOpaqueSections(sections);
+        collectOpaqueSections(sections, cameraX, cameraY, cameraZ);
         int bit = 1 << layer;
         for (int k = 0; k < listCount; k++) {
             if ((listMasks[k] & bit) == 0) continue;
@@ -395,18 +395,24 @@ public final class GlTerrain {
      * dropped by hasNoRenderableLayers, and the rest by a layer mask cached on their CompiledSection, so the layers
      * neither walk the whole list nor look up the layer set per section (that lookup was 26% of the render thread).
      */
-    private static void collectOpaqueSections(List<SectionRenderDispatcher.RenderSection> sections) {
+    private static void collectOpaqueSections(List<SectionRenderDispatcher.RenderSection> sections,
+            double cameraX, double cameraY, double cameraZ) {
         if (listFrame == frameCounter && listSource == sections && listSize == sections.size()) return;
         listFrame = frameCounter;
         listSource = sections;
         listSize = sections.size();
         listCount = 0;
+        // Sodium's fog occlusion: the fog is set up once before the terrain, so one read serves the three layers.
+        double fog = FogOcclusion.glTerrainLimit();
+        boolean sphere = FogOcclusion.glTerrainSphere();
+        boolean fogCulling = !Double.isNaN(fog);
         for (int i = 0, n = sections.size(); i < n; i++) {
             SectionRenderDispatcher.RenderSection section = sections.get(i);
             SectionRenderDispatcher.CompiledSection compiled = section.getCompiled();
             if (compiled.hasNoRenderableLayers()) continue;
             int mask = ((GlTerrainHolders.Compiled) compiled).direct$glLayerMask() & 7;
             if (mask == 0) continue;
+            if (fogCulling && FogOcclusion.hidesGl(section.getOrigin(), cameraX, cameraY, cameraZ, fog, sphere)) continue;
             if (listCount == listSections.length) {
                 listSections = java.util.Arrays.copyOf(listSections, listCount * 2);
                 listMasks = java.util.Arrays.copyOf(listMasks, listCount * 2);

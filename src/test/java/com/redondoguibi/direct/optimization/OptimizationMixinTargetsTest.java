@@ -356,4 +356,81 @@ class OptimizationMixinTargetsTest {
         field(section, "biomes", "Lnet/minecraft/world/level/chunk/PalettedContainerRO;", false);
         method(load("net/minecraft/world/level/chunk/PalettedContainerRO"), "maybeHas", "(Ljava/util/function/Predicate;)Z");
     }
+
+    private static long stringBeforeCall(MethodNode method, String constant, String owner, String name, String descriptor) {
+        long count = 0;
+        for (AbstractInsnNode instruction : method.instructions) {
+            if (instruction instanceof org.objectweb.asm.tree.LdcInsnNode ldc && constant.equals(ldc.cst)) {
+                AbstractInsnNode next = ldc.getNext();
+                while (next != null && next.getOpcode() < 0) next = next.getNext();
+                if (next instanceof MethodInsnNode call && call.owner.equals(owner) && call.name.equals(name)
+                        && call.desc.equals(descriptor)) count++;
+            }
+        }
+        return count;
+    }
+
+    @Test
+    void fogOcclusion() throws IOException {
+        ClassNode levelRenderer = load("net/minecraft/client/renderer/LevelRenderer");
+        MethodNode layer = method(levelRenderer, "renderSectionLayer",
+                "(Lnet/minecraft/client/renderer/RenderType;DDDLorg/joml/Matrix4f;Lorg/joml/Matrix4f;)V");
+        // The skip hook shares the GL terrain's: one emptiness test per section, one RenderSection local in scope.
+        assertEquals(1, invocations(layer, Opcodes.INVOKEVIRTUAL, "net/minecraft/client/renderer/chunk/SectionRenderDispatcher$CompiledSection",
+                "isEmpty", "(Lnet/minecraft/client/renderer/RenderType;)Z"));
+        ClassNode gameRenderer = load("net/minecraft/client/renderer/GameRenderer");
+        for (String shader : new String[] {"Solid", "CutoutMipped", "Cutout", "Translucent", "Tripwire"})
+            method(gameRenderer, "getRendertype" + shader + "Shader", "()Lnet/minecraft/client/renderer/ShaderInstance;");
+        ClassNode renderSystem = load("com/mojang/blaze3d/systems/RenderSystem");
+        method(renderSystem, "getShaderFogStart", "()F");
+        method(renderSystem, "getShaderFogEnd", "()F");
+        method(renderSystem, "getShaderFogColor", "()[F");
+        method(renderSystem, "getShaderFogShape", "()Lcom/mojang/blaze3d/shaders/FogShape;");
+    }
+
+    @Test
+    void batchedEntities() throws IOException {
+        ClassNode levelRenderer = load("net/minecraft/client/renderer/LevelRenderer");
+        MethodNode renderLevel = method(levelRenderer, "renderLevel", RENDER_LEVEL);
+        String profiler = "net/minecraft/util/profiling/ProfilerFiller";
+        // The batching windows open after these profiler sections start and close before destroyProgress.
+        for (String section : new String[] {"entities", "blockentities", "destroyProgress"})
+            assertEquals(1, stringBeforeCall(renderLevel, section, profiler, "popPush", "(Ljava/lang/String;)V"), section);
+        method(levelRenderer, "renderEntity", "(Lnet/minecraft/world/entity/Entity;DDDFLcom/mojang/blaze3d/vertex/PoseStack;"
+                + "Lnet/minecraft/client/renderer/MultiBufferSource;)V");
+        assertEquals(2, invocations(renderLevel, Opcodes.INVOKEVIRTUAL, "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher",
+                "render", "(Lnet/minecraft/world/level/block/entity/BlockEntity;FLcom/mojang/blaze3d/vertex/PoseStack;"
+                        + "Lnet/minecraft/client/renderer/MultiBufferSource;)V"));
+        field(levelRenderer, "renderBuffers", "Lnet/minecraft/client/renderer/RenderBuffers;", true);
+        ClassNode source = load("net/minecraft/client/renderer/MultiBufferSource$BufferSource");
+        field(source, "fixedBuffers", "Ljava/util/SequencedMap;", true);
+        field(source, "lastSharedType", "Lnet/minecraft/client/renderer/RenderType;", false);
+        method(source, "getBuffer", "(Lnet/minecraft/client/renderer/RenderType;)Lcom/mojang/blaze3d/vertex/VertexConsumer;");
+        method(source, "endBatch", "()V");
+        method(source, "endBatch", "(Lnet/minecraft/client/renderer/RenderType;)V");
+        method(source, "endLastBatch", "()V");
+        // Read by reflection to classify render types.
+        field(load("net/minecraft/client/renderer/RenderType$CompositeRenderType"), "state",
+                "Lnet/minecraft/client/renderer/RenderType$CompositeState;", true);
+        ClassNode state = load("net/minecraft/client/renderer/RenderType$CompositeState");
+        field(state, "transparencyState", "Lnet/minecraft/client/renderer/RenderStateShard$TransparencyStateShard;", true);
+        field(state, "depthTestState", "Lnet/minecraft/client/renderer/RenderStateShard$DepthTestStateShard;", true);
+        field(state, "writeMaskState", "Lnet/minecraft/client/renderer/RenderStateShard$WriteMaskStateShard;", true);
+        field(state, "layeringState", "Lnet/minecraft/client/renderer/RenderStateShard$LayeringStateShard;", true);
+        field(state, "outputState", "Lnet/minecraft/client/renderer/RenderStateShard$OutputStateShard;", true);
+        ClassNode shards = load("net/minecraft/client/renderer/RenderStateShard");
+        field(shards, "NO_TRANSPARENCY", "Lnet/minecraft/client/renderer/RenderStateShard$TransparencyStateShard;", true);
+        field(shards, "EQUAL_DEPTH_TEST", "Lnet/minecraft/client/renderer/RenderStateShard$DepthTestStateShard;", true);
+        field(shards, "LEQUAL_DEPTH_TEST", "Lnet/minecraft/client/renderer/RenderStateShard$DepthTestStateShard;", true);
+        field(shards, "COLOR_DEPTH_WRITE", "Lnet/minecraft/client/renderer/RenderStateShard$WriteMaskStateShard;", true);
+        field(shards, "NO_LAYERING", "Lnet/minecraft/client/renderer/RenderStateShard$LayeringStateShard;", true);
+        field(shards, "MAIN_TARGET", "Lnet/minecraft/client/renderer/RenderStateShard$OutputStateShard;", true);
+        field(shards, "ITEM_ENTITY_TARGET", "Lnet/minecraft/client/renderer/RenderStateShard$OutputStateShard;", true);
+        ClassNode bytes = load("com/mojang/blaze3d/vertex/ByteBufferBuilder");
+        method(bytes, "<init>", "(I)V");
+        method(bytes, "discard", "()V");
+        method(bytes, "close", "()V");
+        method(load("com/mojang/blaze3d/vertex/MeshData"), "sortQuads",
+                "(Lcom/mojang/blaze3d/vertex/ByteBufferBuilder;Lcom/mojang/blaze3d/vertex/VertexSorting;)Lcom/mojang/blaze3d/vertex/MeshData$SortState;");
+    }
 }
