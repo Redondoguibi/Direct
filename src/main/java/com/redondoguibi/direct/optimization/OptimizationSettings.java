@@ -103,7 +103,15 @@ public final class OptimizationSettings {
                         + " type once (opaque, then decals, then translucent, in the order each model used them) instead of"
                         + " one draw every time the next model switches texture.",
                 List.of("iris", "oculus", "immediatelyfast"), List.of(), false,
-                "BufferSourceBatchingMixin", "LevelRendererBatchingMixin");
+                "BufferSourceBatchingMixin", "LevelRendererBatchingMixin"),
+        TRANSLUCENT_SORT("sodium.translucent_sort", "Sodium translucency sorting (sort types NONE and STATIC_NORMAL_RELATIVE)",
+                "Chunk sections whose translucent faces all lie on one plane (a sea or lake surface) or on parallel planes"
+                        + " get, when they are built, an order that is right from every camera position, and are never"
+                        + " re-sorted: vanilla re-sorts up to 15 sections per block the camera moves, whatever they hold."
+                        + " Only with the vanilla translucent shader; off with Raydiance, as with Iris (packs may move water).",
+                List.of("sodium", "embeddium", "rubidium"), List.of("raydiance", "iris", "oculus"),
+                "SectionCompilerTranslucentSortMixin", "RenderSectionTranslucentSortMixin", "CompiledSectionSortAccessor",
+                "LevelRendererTranslucentSortMixin");
 
         public final String key;
         public final String inspiration;

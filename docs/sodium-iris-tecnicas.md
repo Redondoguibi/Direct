@@ -53,7 +53,8 @@ As comparações do repositório são de cena parada, num mundo de bench sem mod
 | Passes só quando a opção do pack usa | Iris | Feito (`whenAny` do Raydiance) | `shaderpacks-1.9.md` do Raydiance |
 | Meshing próprio (sem `BufferBuilder` vanilla) | Sodium | Não | — |
 | Estimadores de build e upload, apresentação imediata | Sodium | Não; baseline medido | `tarefa.md`, D03 |
-| Ordenação translúcida por cruzamento de planos (GFNI) | Sodium | Não | `tarefa.md`, D06 |
+| **Ordem translúcida fixa (tipos `NONE` e `STATIC`)** | Sodium translucency sorting | **Novo** (`sodium.translucent_sort`) | abaixo |
+| Reordenação translúcida por cruzamento de planos (GFNI, tipo `DYNAMIC`) | Sodium | Não | `tarefa.md`, D06 |
 | Arena por região, draws sem troca de VB/IB | Sodium | GL sim (uma arena); DX12 não (VB/IB por seção no comando indireto) | abaixo |
 | Staging persistente mapeado | Sodium | Não | `tarefa.md`, D04 |
 | Cuboides de modelo e partículas sem chamadas por vértice | Sodium | Não (o 1.21.1 já tem o caminho rápido do `BufferBuilder`) | — |
@@ -138,6 +139,20 @@ Fica desligada quando Iris, Oculus ou ImmediatelyFast estão instalados.
 
 **Diagnóstico:** `-Ddirect.batchingDebug=true` registra a cada 20 s quantos draws saíram para quantos pedidos de buffer.
 
+### Ordem translúcida fixa (`sodium.translucent_sort`, ligada)
+
+- **O problema.** A cada bloco que a câmera anda, o vanilla reordena os quads translúcidos de até 15 seções visíveis: uma ordenação por distância dos centros num worker e um upload de índices na render thread (no Só DX12, mais uma chamada JNI). Ele faz isso seja qual for o conteúdo da seção. Na superfície do mar, toda reordenação é desperdício.
+- **O que o Direct faz agora.** Ao montar a seção, o Direct olha a geometria translúcida (tipos `NONE` e `STATIC_NORMAL_RELATIVE` do Sodium):
+  - **Um plano só** (mar, lago, um vidro isolado): nenhuma ordem muda a imagem. A seção mantém a ordem do vanilla e nunca é reordenada.
+  - **Planos paralelos** (gelo sobre água, pisos de vidro): o Direct grava uma ordem que vale de qualquer posição da câmera. As faces voltadas para `+n` vão do plano mais baixo ao mais alto; as voltadas para `−n`, do mais alto ao mais baixo. A seção também nunca é reordenada.
+  - **Qualquer outra coisa** (janelas, blocos de vidro, água corrente em rampa) continua com o vanilla.
+- **Por que é exato.** A camada translúcida usa back-face culling. Em planos paralelos, uma face voltada para `+n` só aparece com a câmera do lado `+n` do plano dela, e ao longo de qualquer raio o plano de `d` maior é o mais próximo. Duas faces visíveis voltadas para lados opostos deixam a câmera entre os planos, e nenhum raio passa pelas duas. A ordem por distância dos centros, a do vanilla, pode errar nessas sobreposições; esta não erra.
+- **Ganho esperado.** Menos trabalho de ordenação e upload ao andar perto de água. As 15 vagas por bloco passam a ir para as seções que de fato precisam de nova ordem, então a translucência perto da câmera fica correta mais rápido. Não espero diferença de FPS fora de cenas com muita água ou vidro.
+- **Quando fica desligada.** Com Raydiance, Iris ou Oculus, porque packs podem mover os vértices da água (ondas). Também fica desligada quando um resource pack troca `rendertype_translucent.json` ou `.vsh`; a checagem é refeita a cada recarga. Sodium e Embeddium já fazem isso.
+- **Testes.** `TranslucentSortTest` lança raios contra 400 seções aleatórias de planos paralelos (alinhados e inclinados), de câmeras aleatórias. Ao longo de cada raio, as faces atingidas têm que estar na ordem de trás para frente; uma ordem invertida falha o teste. Também há casos de mar, gelo sobre água, quads degenerados, dobrados e não planares. `OptimizationMixinTargetsTest` confere os alvos no bytecode do 1.21.1.
+
+**Diagnóstico:** `-Ddirect.translucentSortDebug=true` registra a cada 20 s quantas malhas ficaram `none`, `static` e `dynamic`, e quantas reordenações foram puladas.
+
 ### `ExecuteIndirect` contra desenho direto no terreno DX12
 
 - **O que muda.** `-Ddirect.dx12.executeIndirect=false` grava um `DrawIndexedInstanced` por grupo de faces, no lugar do `ExecuteIndirect` (o padrão). `=true` força o indireto. O log registra a escolha.
@@ -159,14 +174,15 @@ Mesmo mundo, mesma rota e execuções alternadas (A, B, B, A), com `docs/bench/r
 | Fog occlusion | Nether ou debaixo d'água, sem Raydiance | `-Ddirect.opt.sodium.fog_occlusion=false` | sem chave |
 | Entidades em lote | Muitas entidades (fazenda), GL e Só DX12 | sem chave | `-Ddirect.opt.iris.batched_entities=true -Ddirect.batchingDebug=true` |
 | `ExecuteIndirect` | Só DX12 + Lus, rota fixa | sem chave | `-Ddirect.dx12.executeIndirect=false` |
+| Ordem translúcida fixa | Rota de exploração sobre o mar, sem Raydiance | `-Ddirect.opt.sodium.translucent_sort=false` | sem chave (e `-Ddirect.translucentSortDebug=true` numa execução) |
 
-Registrar FPS, p95 e p99 das janelas 2 e 3 e, para o lote, as linhas `Direct batched entities`. A regra do projeto vale: só fica ligado por padrão o que ganhar acima da variação.
+Registrar FPS, p95 e p99 das janelas 2 e 3 e as linhas de diagnóstico (`Direct batched entities`, `Direct static translucent sort`). A regra do projeto vale: só fica ligado por padrão o que ganhar acima da variação.
 
 ## O que ainda falta, em ordem sugerida
 
 1. **Medir os três itens acima.** Se `ExecuteIndirect` perder na UHD 630, vale o passo 2.
 2. **Draws sem troca de VB/IB no DX12, como as regiões do Sodium.** Seções na mesma página da arena com um VB/IB só, deslocamento por `BaseVertexLocation`, e o deslocamento da seção lido por instância (`StartInstanceLocation`). A assinatura indireta passa a ter só o draw.
-3. **Ordenação translúcida por cruzamento de planos (D06).** O vanilla reordena até 15 seções a cada bloco andado.
+3. **Reordenação translúcida por cruzamento de planos (GFNI, D06).** Os tipos `NONE` e `STATIC` já entraram. Falta o `DYNAMIC`: reordenar uma seção só quando a câmera cruza um dos planos dela, no lugar do gatilho de 1 bloco do vanilla.
 4. **Estimadores de build e upload (D03).** Primeiro medir a latência entre a seção ficar suja e aparecer.
 5. **Meshing próprio.** Maior ganho em exploração, e o maior trabalho. O Direct empacota em cima do `SectionCompiler` vanilla.
 

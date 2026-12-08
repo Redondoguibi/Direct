@@ -103,6 +103,9 @@ class OptimizationSettingsTest {
         assertFalse(withIris.enabled(OptimizationSettings.Feature.BATCHED_ENTITIES));
         assertFalse(withIris.enabled(OptimizationSettings.Feature.FOG_OCCLUSION));
         assertFalse(OptimizationSettings.resolve(file, "raydiance"::equals).enabled(OptimizationSettings.Feature.FOG_OCCLUSION));
+        // Packs may move water vertices: no fixed translucent order with a shader mod either.
+        for (String shaders : new String[] {"raydiance", "iris", "oculus"})
+            assertFalse(OptimizationSettings.resolve(file, shaders::equals).enabled(OptimizationSettings.Feature.TRANSLUCENT_SORT), shaders);
         // The master switch can be forced off too.
         var off = OptimizationSettings.resolve(file, id -> false, key -> key.equals("direct.opt.enabled") ? "false" : null);
         for (var feature : OptimizationSettings.Feature.values()) assertFalse(off.enabled(feature));

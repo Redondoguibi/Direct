@@ -52,7 +52,11 @@
     "ClientLevelBlockTintMixin",
     "LevelRendererFogOcclusionMixin",
     "BufferSourceBatchingMixin",
-    "LevelRendererBatchingMixin"
+    "LevelRendererBatchingMixin",
+    "SectionCompilerTranslucentSortMixin",
+    "RenderSectionTranslucentSortMixin",
+    "CompiledSectionSortAccessor",
+    "LevelRendererTranslucentSortMixin"
   ],
   "injectors": {
     "defaultRequire": 1

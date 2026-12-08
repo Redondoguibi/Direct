@@ -32,7 +32,8 @@ class OptimizationMixinTargetsTest {
 
     private static MethodNode method(ClassNode owner, String name, String descriptor) {
         return owner.methods.stream().filter(m -> m.name.equals(name) && m.desc.equals(descriptor)).findFirst()
-                .orElseThrow(() -> new AssertionError(owner.name + "." + name + descriptor + " not found"));
+                .orElseThrow(() -> new AssertionError(owner.name + "." + name + descriptor + " not found; same name: "
+                        + owner.methods.stream().filter(m -> m.name.equals(name)).map(m -> m.desc).toList()));
     }
 
     private static void field(ClassNode owner, String name, String descriptor, boolean expectFinal) {
@@ -432,5 +433,45 @@ class OptimizationMixinTargetsTest {
         method(bytes, "close", "()V");
         method(load("com/mojang/blaze3d/vertex/MeshData"), "sortQuads",
                 "(Lcom/mojang/blaze3d/vertex/ByteBufferBuilder;Lcom/mojang/blaze3d/vertex/VertexSorting;)Lcom/mojang/blaze3d/vertex/MeshData$SortState;");
+    }
+
+    @Test
+    void translucentSort() throws IOException {
+        String meshData = "com/mojang/blaze3d/vertex/MeshData";
+        String sortQuads = "(Lcom/mojang/blaze3d/vertex/ByteBufferBuilder;Lcom/mojang/blaze3d/vertex/VertexSorting;)"
+                + "Lcom/mojang/blaze3d/vertex/MeshData$SortState;";
+        // NeoForge's compile overload with the additional renderers does the work; the vanilla one delegates to it.
+        MethodNode compile = method(load("net/minecraft/client/renderer/chunk/SectionCompiler"), "compile",
+                "(Lnet/minecraft/core/SectionPos;Lnet/minecraft/client/renderer/chunk/RenderChunkRegion;"
+                        + "Lcom/mojang/blaze3d/vertex/VertexSorting;Lnet/minecraft/client/renderer/SectionBufferBuilderPack;"
+                        + "Ljava/util/List;)Lnet/minecraft/client/renderer/chunk/SectionCompiler$Results;");
+        assertEquals(1, invocations(compile, Opcodes.INVOKEVIRTUAL, meshData, "sortQuads", sortQuads));
+        // The order a VertexSorting returns is the order written: the fixed order goes through it.
+        MethodNode buildSorted = method(load("com/mojang/blaze3d/vertex/MeshData$SortState"), "buildSortedIndexBuffer",
+                "(Lcom/mojang/blaze3d/vertex/ByteBufferBuilder;Lcom/mojang/blaze3d/vertex/VertexSorting;)"
+                        + "Lcom/mojang/blaze3d/vertex/ByteBufferBuilder$Result;");
+        assertEquals(1, invocations(buildSorted, Opcodes.INVOKEINTERFACE, "com/mojang/blaze3d/vertex/VertexSorting", "sort",
+                "([Lorg/joml/Vector3f;)[I"));
+        ClassNode sorting = load("com/mojang/blaze3d/vertex/VertexSorting");
+        assertEquals(1, sorting.methods.stream().filter(m -> (m.access & Opcodes.ACC_ABSTRACT) != 0).count(),
+                "VertexSorting must stay a functional interface");
+        MethodNode meshSort = method(load(meshData), "sortQuads", sortQuads);
+        assertEquals(1, invocations(meshSort, Opcodes.INVOKEVIRTUAL, "com/mojang/blaze3d/vertex/MeshData$SortState",
+                "buildSortedIndexBuffer", "(Lcom/mojang/blaze3d/vertex/ByteBufferBuilder;Lcom/mojang/blaze3d/vertex/VertexSorting;)"
+                        + "Lcom/mojang/blaze3d/vertex/ByteBufferBuilder$Result;"));
+        method(load(meshData), "drawState", "()Lcom/mojang/blaze3d/vertex/MeshData$DrawState;");
+        method(load(meshData), "vertexBuffer", "()Ljava/nio/ByteBuffer;");
+        ClassNode compiled = load("net/minecraft/client/renderer/chunk/SectionRenderDispatcher$CompiledSection");
+        field(compiled, "transparencyState", "Lcom/mojang/blaze3d/vertex/MeshData$SortState;", false);
+        method(compiled, "isEmpty", "(Lnet/minecraft/client/renderer/RenderType;)Z");
+        ClassNode section = load("net/minecraft/client/renderer/chunk/SectionRenderDispatcher$RenderSection");
+        method(section, "getCompiled", "()Lnet/minecraft/client/renderer/chunk/SectionRenderDispatcher$CompiledSection;");
+        String resort = "(Lnet/minecraft/client/renderer/RenderType;Lnet/minecraft/client/renderer/chunk/SectionRenderDispatcher;)Z";
+        method(section, "resortTransparency", resort);
+        ClassNode levelRenderer = load("net/minecraft/client/renderer/LevelRenderer");
+        assertEquals(1, invocations(method(levelRenderer, "renderSectionLayer",
+                "(Lnet/minecraft/client/renderer/RenderType;DDDLorg/joml/Matrix4f;Lorg/joml/Matrix4f;)V"), Opcodes.INVOKEVIRTUAL,
+                "net/minecraft/client/renderer/chunk/SectionRenderDispatcher$RenderSection", "resortTransparency", resort));
+        method(levelRenderer, "allChanged", "()V");
     }
 }
