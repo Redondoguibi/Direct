@@ -183,7 +183,7 @@ Registrar FPS, p95 e p99 das janelas 2 e 3 e as linhas de diagnóstico (`Direct 
 1. **Medir os três itens acima.** Se `ExecuteIndirect` perder na UHD 630, vale o passo 2.
 2. **Draws sem troca de VB/IB no DX12, como as regiões do Sodium.** Seções na mesma página da arena com um VB/IB só, deslocamento por `BaseVertexLocation`, e o deslocamento da seção lido por instância (`StartInstanceLocation`). A assinatura indireta passa a ter só o draw.
 3. **Reordenação translúcida por cruzamento de planos (GFNI, D06).** Os tipos `NONE` e `STATIC` já entraram. Falta o `DYNAMIC`: reordenar uma seção só quando a câmera cruza um dos planos dela, no lugar do gatilho de 1 bloco do vanilla.
-4. **Estimadores de build e upload (D03).** Primeiro medir a latência entre a seção ficar suja e aparecer.
+4. **Estimadores de build e upload (D03).** Primeiro medir a latência entre a seção ficar suja e aparecer. A medição já existe: `-Ddirect.sectionLatency=true` (rota de exploração e edição de blocos, ver `tarefa.md`).
 5. **Meshing próprio.** Maior ganho em exploração, e o maior trabalho. O Direct empacota em cima do `SectionCompiler` vanilla.
 
 ## Raydiance
