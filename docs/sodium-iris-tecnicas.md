@@ -63,7 +63,7 @@ As comparações do repositório são de cena parada, num mundo de bench sem mod
 
 ### Fog occlusion (`sodium.fog_occlusion`, ligado)
 
-Uma seção deixa de ser desenhada quando todo ponto que a geometria dela alcança fica além do fim de uma névoa opaca. O alcance é a caixa da seção mais 1 bloco, porque modelos de bloco vão de −1 a +2 blocos. Vale no terreno OpenGL do Direct (sólido e cutout) e no laço vanilla (inclusive translúcido e tripwire).
+Uma seção deixa de ser desenhada quando todo ponto que a geometria dela alcança fica além do fim de uma névoa opaca. O alcance é a caixa da seção mais 1 bloco, porque modelos de bloco vão de −1 a +2 blocos. Vale no terreno OpenGL do Direct (sólido e cutout), no laço vanilla (inclusive translúcido e tripwire) e, depois das medições de 08/12, também no terreno DX12 (todas as camadas, só com o shader de terreno do próprio Direct: sem pack, passes de mundo, passes de extensão nem efeitos de terreno).
 
 **Por que a imagem não muda:**
 - O shader vanilla calcula a distância de névoa por vértice: comprimento na esfera, `max(comprimento(xz), |y|)` no cilindro.
@@ -71,7 +71,7 @@ Uma seção deixa de ser desenhada quando todo ponto que a geometria dela alcan�
 - As duas distâncias são convexas, então nenhum fragmento da seção fica mais perto que o ponto mais próximo da caixa.
 - A seção inteira sairia pintada de cor de névoa. No lugar dela aparece o céu, que o vanilla também desenha com névoa.
 
-É o mesmo caso que o Sodium recorta, com a mesma folga de 0,5 bloco no fim.
+É o mesmo caso que o Sodium recorta, com a mesma folga de 0,5 bloco no fim. O shader de terreno DX12 mede a mesma distância (esfera ou cilindro a partir da câmera) e, depois de `fogParams.y`, devolve `lerp(cor, fogColor, fogColor.a)`: o mesmo resultado. Uma seção recortada ali não vai para o DX12 nem volta para o vanilla.
 
 **Quando fica desligado:**
 - névoa com alpha < 1;
@@ -96,6 +96,16 @@ No Overworld com o ar limpo, o ganho é o anel de seções que o teste vanilla p
 - Névoa translúcida, desligada e sem fim.
 
 **Diagnóstico:** `-Ddirect.fogOcclusionDebug=true` registra a cada 20 s quantos desenhos de seção foram pulados.
+
+**Medido (08/12/2026, UHD 630, `84571b7`, ainda sem o terreno DX12).** A/B/B/A, FPS médio das janelas 2 e 3. O Roblox Studio ficou aberto e deixou as execuções A ruidosas:
+
+| Cena | A (desligado) | B (ligado) | Ganho |
+| --- | --- | --- | --- |
+| Nether, GL | 161,6 e 100,8 | 291,4 e 309,1 | +86% contra a 1ª A (a 2ª A foi prejudicada pelo PC) |
+| Debaixo d'água, GL | 152,2 e 188,4 | 197,9 e 212,8 | +21% |
+| Debaixo d'água, Só DX12 | 113,0 e 112,6 | 118,6 e 119,7 | +6% (só a camada translúcida, que passa pelo laço vanilla) |
+
+Seções puladas em regime: ~70% debaixo d'água e ~71% no Nether (GL). No Só DX12 do Nether, o log caía para "0 of 0" assim que o terreno DX12 assumia: daí a extensão ao terreno DX12.
 
 ### Entidades e block entities em lote (`iris.batched_entities`, experimental, desligado)
 
@@ -139,6 +149,15 @@ Fica desligada quando Iris, Oculus ou ImmediatelyFast estão instalados.
 
 **Diagnóstico:** `-Ddirect.batchingDebug=true` registra a cada 20 s quantos draws saíram para quantos pedidos de buffer.
 
+**Medido (08/12/2026, UHD 630, `84571b7`).** Cena com 80 mobs de 16 tipos, 80 armor stands com armadura encantada e nome visível, 240 molduras, 80 placas, 40 banners e block entities variados. A/B/B/A, FPS médio das janelas 2 e 3:
+
+| Modo | A (desligado) | B (ligado) | Ganho | p99 A → B |
+| --- | --- | --- | --- | --- |
+| GL | 21,0 e 29,7 | 40,5 e 48,1 | +75% | 73,6/65,1 → 36,7/37,5 ms |
+| Só DX12 | 31,1 e 33,2 | 53,1 e 57,1 | +71% | 48,9/41,2 → 30,4/23,1 ms |
+
+~36 draws para ~2.430 pedidos de buffer por janela, sem barreiras e sem erros. Na comparação de capturas, brilho de encantamento, placas, banners, molduras, baús, shulkers, slime e creeper carregado saem iguais. **Uma diferença:** o fundo semitransparente das plaquinhas de nome fica mais escuro (luminância 83 → 72 num nome). Esse fundo não testa nem grava profundidade; no vanilla, as entidades desenhadas depois na lista cobrem parte dele, e no lote ele vem depois de todos os opacos.
+
 ### Ordem translúcida fixa (`sodium.translucent_sort`, ligada)
 
 - **O problema.** A cada bloco que a câmera anda, o vanilla reordena os quads translúcidos de até 15 seções visíveis: uma ordenação por distância dos centros num worker e um upload de índices na render thread (no Só DX12, mais uma chamada JNI). Ele faz isso seja qual for o conteúdo da seção. Na superfície do mar, toda reordenação é desperdício.
@@ -153,11 +172,14 @@ Fica desligada quando Iris, Oculus ou ImmediatelyFast estão instalados.
 
 **Diagnóstico:** `-Ddirect.translucentSortDebug=true` registra a cada 20 s quantas malhas ficaram `none`, `static` e `dynamic`, e quantas reordenações foram puladas.
 
+**Medido (08/12/2026, UHD 630, `5296931`, rota de exploração sobre oceano morno).** FPS empatado: 181,5/187,8 desligado, 183,0/183,2 ligado. Puladas 1.250–2.415 reordenações a cada 20 s. Malhas por 20 s: `none` 97–186, `static` 0–8, `dynamic` 287–696 (contam seções que nunca ficam visíveis). Imagem igual; a cena de vidro (piscina, gelo sobre água, pisos de vidro empilhados, paredes e painéis) saiu idêntica pixel a pixel.
+
 ### `ExecuteIndirect` contra desenho direto no terreno DX12
 
 - **O que muda.** `-Ddirect.dx12.executeIndirect=false` grava um `DrawIndexedInstanced` por grupo de faces, no lugar do `ExecuteIndirect` (o padrão). `=true` força o indireto. O log registra a escolha.
 - **Por que testar.** O Sodium envia o terreno com multi-draw direto. No caminho GL do Direct, o indireto foi o mais lento na UHD 630: 1,75 ms contra 1,22 ms de GPU para os mesmos desenhos ([terreno-gl.md](terreno-gl.md)).
 - **O que nunca foi medido.** No DX12, o comando indireto do Direct troca VB, IB e constantes a cada desenho, e as duas formas nunca foram comparadas nessa GPU. A opção `useExecuteIndirect` já existia no painel. A chave serve só para o A/B no harness.
+- **Medido (08/12/2026, Só DX12 + Lus, vista fixa).** Empate: 95,0/94,1 FPS com o indireto, 94,9/94,9 sem; GPU das listas do backend 4,06–4,18 ms nos dois. Nessa GPU, trocar VB/IB por comando não custa o bastante para justificar os draws em região no DX12.
 
 ### Chaves `-D` para as otimizações
 
@@ -180,8 +202,8 @@ Registrar FPS, p95 e p99 das janelas 2 e 3 e as linhas de diagnóstico (`Direct 
 
 ## O que ainda falta, em ordem sugerida
 
-1. **Medir os três itens acima.** Se `ExecuteIndirect` perder na UHD 630, vale o passo 2.
-2. **Draws sem troca de VB/IB no DX12, como as regiões do Sodium.** Seções na mesma página da arena com um VB/IB só, deslocamento por `BaseVertexLocation`, e o deslocamento da seção lido por instância (`StartInstanceLocation`). A assinatura indireta passa a ter só o draw.
+1. **Medições:** feitas em 08/12 (acima). Fog occlusion e lote ganham; `ExecuteIndirect` e ordem translúcida empatam no FPS.
+2. **Draws sem troca de VB/IB no DX12, como as regiões do Sodium.** Adiado: o A/B do `ExecuteIndirect` empatou, então a troca de VB/IB não pesa nessa GPU.
 3. **Reordenação translúcida por cruzamento de planos (GFNI, D06).** Os tipos `NONE` e `STATIC` já entraram. Falta o `DYNAMIC`: reordenar uma seção só quando a câmera cruza um dos planos dela, no lugar do gatilho de 1 bloco do vanilla.
 4. **Estimadores de build e upload (D03).** Primeiro medir a latência entre a seção ficar suja e aparecer. A medição já existe: `-Ddirect.sectionLatency=true` (rota de exploração e edição de blocos, ver `tarefa.md`).
 5. **Meshing próprio.** Maior ganho em exploração, e o maior trabalho. O Direct empacota em cima do `SectionCompiler` vanilla.

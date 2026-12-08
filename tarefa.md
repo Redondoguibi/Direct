@@ -95,7 +95,8 @@ Referência conceitual: Sodium (`RenderSectionManager`, estimadores de custo/tam
 > - Só DX12 + Lus, exploração (5 rodadas de 3×60 s): 76–95 FPS, p99 23–29 ms, 1–16 quadros acima de 50 ms por janela. Duas travadas de ~1 s apareceram numa rodada e não se repetiram nas outras quatro, sem causa encontrada (GC ≤ 30 ms; o JFR não gravou nesse harness, nem com `dumponexit` nem com `duration`). O servidor integrado atrasa até 2,3 s gerando terreno.
 > - Upload no Só DX12: ~520–640 ms por 60 s (~0,1 ms por quadro) e fila pendente vazia em todas as amostras. Um orçamento adaptativo de upload não tem o que ganhar nessa cena. O agendamento que importa é o de compilação do vanilla.
 > - Próximo passo: medir a latência entre a seção ficar suja e aparecer (por seção, p50/p95) antes de mudar a prioridade de compilação.
-> - **2026-12-08: instrumentação pronta, ainda não rodada.** `-Ddirect.sectionLatency=true` registra a cada 20 s, em `Direct section latency`, o tempo entre a mudança que deixa a seção obsoleta (edição de bloco, dados de chunk, seção reciclada pela `ViewArea`) e o `setCompiled` da malha nova, já com os uploads: edições do jogador e demais mudanças separadas, n, p50, p95 e máximo, mais o trecho depois do agendamento da compilação. Sem a chave, o mixin nem é aplicado. "Demais mudanças" inclui o tempo em que a seção esperou entrar na vista.
+> - **2026-12-08: medido** (rota de exploração padrão, sem edições, `5296931`). Depois do agendamento, p50 ~20 ms e p95 68–172 ms em regime nos dois modos (a primeira janela, com o carregamento, chega a 970 ms de p95). Desde a mudança, que inclui gerar o chunk e esperar entrar na vista: GL p50 2,2–6,2 s, p95 6,1–10,8 s, 3.891–5.747 seções por 20 s; Só DX12 p50 5,7–14,6 s, p95 9,0–17,1 s, só 795–3.959 seções por 20 s no meio da rota. A compilação em si não é o gargalo: no Só DX12 as seções esperam mais antes de serem agendadas. Investigar isso antes de qualquer estimador.
+> - **2026-12-08: instrumentação pronta.** `-Ddirect.sectionLatency=true` registra a cada 20 s, em `Direct section latency`, o tempo entre a mudança que deixa a seção obsoleta (edição de bloco, dados de chunk, seção reciclada pela `ViewArea`) e o `setCompiled` da malha nova, já com os uploads: edições do jogador e demais mudanças separadas, n, p50, p95 e máximo, mais o trecho depois do agendamento da compilação. Sem a chave, o mixin nem é aplicado. "Demais mudanças" inclui o tempo em que a seção esperou entrar na vista.
 
 ### [ ] D04 — Arenas gráficas eficientes e staging
 
@@ -121,6 +122,8 @@ Referência conceitual: Sodium (`RenderSectionManager`, estimadores de custo/tam
 - Reutilizar comandos, offsets, descriptors e bindings estáveis. Evitar reconstruir listas completas quando só uma região mudou.
 - Respeitar a ordenação de transparência, mudanças de shader e lifetime dos recursos. Invalidar corretamente em unload, compactação, reload e troca de modo.
 - Avaliar separadamente GL multi-draw por base vertex e indirect na UHD 630: o código registra que indirect pode ser mais lento nesse driver.
+
+> **Medido (2026-12-08), DX12:** `-Ddirect.dx12.executeIndirect=false` (um `DrawIndexedInstanced` por grupo de faces) contra `ExecuteIndirect`, Só DX12 + Lus, vista fixa: empate (94,9 contra 94,1–95,0 FPS; GPU das listas 4,1 ms nos dois). Detalhes em `docs/sodium-iris-tecnicas.md`.
 - Aceite: menor tempo de preparação/submissão CPU sem aumentar GPU time ou causar desenhos de geometria obsoleta.
 
 ### [ ] D06 — Ordenação translúcida e classificação de materiais

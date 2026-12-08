@@ -99,6 +99,28 @@ public final class FogOcclusion {
 
     static boolean glTerrainSphere() { return sphere; }
 
+    /**
+     * Direct's DX12 terrain (its own HLSL, no shader pack): the culling distance for this frame, or {@code NaN}. That
+     * shader measures the same distance (sphere or cylinder from the camera) and, past {@code fogParams.y}, returns
+     * {@code lerp(color, fogColor, fogColor.a)}: the vanilla result. {@code multiplier} is the API fog-distance
+     * multiplier the frame applies to start and end.
+     */
+    public static double dx12TerrainLimit(float multiplier) {
+        report();
+        if (!featureEnabled()) return Double.NaN;
+        float[] color = RenderSystem.getShaderFogColor();
+        limit = cullDistance(RenderSystem.getShaderFogStart() * multiplier, RenderSystem.getShaderFogEnd() * multiplier, color[3]);
+        sphere = RenderSystem.getShaderFogShape() == FogShape.SPHERE;
+        return limit;
+    }
+
+    public static boolean dx12TerrainSphere() { return sphere; }
+
+    /** DX12 terrain: whether a section at this origin is entirely fogged for {@link #dx12TerrainLimit(float)}. */
+    public static boolean hidesDx12(BlockPos origin, double camX, double camY, double camZ, double distance, boolean sphereShape) {
+        return hidesGl(origin, camX, camY, camZ, distance, sphereShape);
+    }
+
     /** GL terrain: whether a section at this origin is entirely fogged for {@link #glTerrainLimit()}. */
     static boolean hidesGl(BlockPos origin, double camX, double camY, double camZ, double distance, boolean sphereShape) {
         considered++;
