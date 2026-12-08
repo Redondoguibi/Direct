@@ -103,9 +103,18 @@ No Overworld com o ar limpo, o ganho é o anel de seções que o teste vanilla p
 | --- | --- | --- | --- |
 | Nether, GL | 161,6 e 100,8 | 291,4 e 309,1 | +86% contra a 1ª A (a 2ª A foi prejudicada pelo PC) |
 | Debaixo d'água, GL | 152,2 e 188,4 | 197,9 e 212,8 | +21% |
-| Debaixo d'água, Só DX12 | 113,0 e 112,6 | 118,6 e 119,7 | +6% (só a camada translúcida, que passa pelo laço vanilla) |
+| Debaixo d'água, Só DX12 | 113,0 e 112,6 | 118,6 e 119,7 | +6% (só a camada translúcida, que passava pelo laço vanilla) |
 
 Seções puladas em regime: ~70% debaixo d'água e ~71% no Nether (GL). No Só DX12 do Nether, o log caía para "0 of 0" assim que o terreno DX12 assumia: daí a extensão ao terreno DX12.
+
+**Medido no terreno DX12 (08/12/2026, `111339c`, Só DX12, mesmas cenas, outra rodada com menos carga de fundo; compare só dentro da rodada):**
+
+| Cena | A (desligado) | B (ligado) | Ganho | p99 A → B |
+| --- | --- | --- | --- | --- |
+| Nether, Só DX12 | 114,3 e 132,3 | 222,3 e 220,7 | +80% | 10,7/10,2 → 8,1/8,3 ms |
+| Debaixo d'água, Só DX12 | 186,9 e 186,1 | 225,4 e 227,0 | +21% | 10,1/10,2 → 8,0/7,9 ms |
+
+Seções puladas em regime: ~71% no Nether e ~70% debaixo d'água. Capturas de A e B na mesma posição (cinco quadros por cena): as diferenças ficam em 0,00–0,16% dos pixels, só partículas e a animação da água, do mesmo tamanho que entre dois quadros da mesma execução. Nenhum erro do Direct.
 
 ### Entidades e block entities em lote (`iris.batched_entities`, experimental, desligado)
 
