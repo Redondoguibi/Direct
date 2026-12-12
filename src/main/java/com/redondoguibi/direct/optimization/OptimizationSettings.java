@@ -111,7 +111,25 @@ public final class OptimizationSettings {
                         + " Only with the vanilla translucent shader; off with Raydiance, as with Iris (packs may move water).",
                 List.of("sodium", "embeddium", "rubidium"), List.of("raydiance", "iris", "oculus"),
                 "SectionCompilerTranslucentSortMixin", "RenderSectionTranslucentSortMixin", "CompiledSectionSortAccessor",
-                "LevelRendererTranslucentSortMixin");
+                "LevelRendererTranslucentSortMixin"),
+        RADIX_QUAD_SORT("direct.radix_quad_sort", "Sodium translucency sorting (radix sort of quad distances)",
+                "Translucent quads (entities, items, water and glass in chunks) are put in back-to-front order with a"
+                        + " radix sort instead of a comparator merge sort. The order is exactly vanilla's, ties included.",
+                List.of(), "VertexSortingRadixMixin"),
+        MODEL_CUBE_CORNERS("direct.model_cube_corners", "Sodium/Embeddium entity model cuboids (shared corner transform)",
+                "Entity and block-entity model cubes transform their 8 corners once instead of their 24 vertices. The"
+                        + " vertices written are identical.",
+                List.of("sodium", "embeddium", "rubidium"), List.of("entity_model_features"), "ModelCubeCornersMixin"),
+        ENTITY_COLLISIONS("lithium.entity_collisions", "Lithium EntityClassGroup MINECART_BOAT_LIKE_COLLISION",
+                "Moving entities skip the scan of nearby mobs for hard collisions when no boat, shulker or other entity that"
+                        + " can be collided with is in range (each chunk section counts them). The result is"
+                        + " vanilla's empty list. Server and client.",
+                List.of("lithium", "canary", "radium"), "CommonLevelAccessorCollisionMixin", "EntitySectionCollisionMixin",
+                "LevelEntityGetterInvoker", "LevelEntityGetterAdapterAccessor"),
+        SAMPLER_LOCATIONS("immediatelyfast.sampler_locations", "ImmediatelyFast / Sodium shader sampler location cache",
+                "Applying a shader uses the sampler locations stored when it was linked instead of asking the driver for"
+                        + " each one again before every draw setup.",
+                List.of("immediatelyfast"), "ShaderInstanceSamplerLocationMixin");
 
         public final String key;
         public final String inspiration;

@@ -165,6 +165,16 @@ Referências conceituais: ImmediatelyFast, Iris e otimizações de render imedia
 - Avaliar atlas compatíveis de mapas/glifos, cache de texto de placas e emissão eficiente de cuboides/partículas somente quando o profiler mostrar oportunidade.
 - Aceite: menos custo de CPU e draw setup em cenas com entidades, máquinas e HUD; não regredir transparência, armor trims, fontes, GUI de mods ou shaderpacks.
 
+> **Status (2026-12-12): parcial, três passos exatos implementados e medidos.** Detalhes em `docs/perfil-cpu-entidades-servidor.md`.
+> - Perfil JFR (por `jcmd`, `docs/bench/profile-case.ps1`) da cena de entidades com lote ligado: a GPU fica em ~58%, então a cena é limitada pela CPU. Na render thread, `BufferBuilder.addVertex` leva 34%: cubos de modelo 21%, itens das molduras (`putBulkData`) 22%, ordenação translúcida 8%, texto 7%. No tempo nativo: `glDrawElements` 32%, `glBufferData` 20%, `glGetUniformLocation` 4%.
+> - Feito, com a saída bit a bit igual à do vanilla:
+>   - `direct.radix_quad_sort`: radix sort estável com a ordem do merge sort do vanilla;
+>   - `direct.model_cube_corners`: 8 cantos transformados por cubo, no lugar de 24 vértices;
+>   - `immediatelyfast.sampler_locations`: localizações de sampler guardadas no link.
+> - Testes: `QuadSortingTest`, `ModelCubesTest`, alvos no bytecode.
+> - Medido em duas rodadas A/B/B/A: FPS 63,2 → 65,1 (+2,9%) e p95 18,6 → 17,8 ms.
+> - Pendente: `putBulkData` sem alocações, buffers imediatos persistentes (com D04) e cache de texto de placas.
+
 ### [ ] D09 — Recuperar instancing do Flywheel/Create em Só DX12
 
 **Importante:** o código auditado força o backend Flywheel para `off` nesse modo, fazendo Create recorrer à renderização convencional. Isso é funcional, mas perde seu instancing especializado.
@@ -234,6 +244,15 @@ Não transformar o Direct em um clone de Lithium, FerriteCore, ModernFix, Moonri
 - Avaliar técnicas de Noisium no preenchimento de paletas durante geração, C2ME no agendamento concorrente e Moonrise/Starlight em chunks/iluminação apenas como referências. Preferir compatibilidade com esses mods a reescrever seus subsistemas inteiros.
 - C2ME e Moonrise podem disputar a mesma infraestrutura de chunks; não ativar dois sistemas concorrentes incompatíveis. Validar versões exatas do NeoForge.
 - Aceite: redução comprovada de MSPT, tempo de geração/carregamento ou GC; resultados do mundo e comportamento equivalentes. Não apresentar ganho de MSPT como ganho de FPS.
+
+> **Status (2026-12-12): primeiro passo implementado e medido.** Detalhes em `docs/perfil-cpu-entidades-servidor.md`.
+> - O `benchfps` 1.2.0 grava o MSPT do servidor integrado por janela (média e p95).
+> - Perfil com 360 mobs de IA: `Brain` 31% do tick, movimento 24%, colisão com entidades 7%, com blocos 10%, POI 5%, pulo das cabras 10%.
+> - `lithium.entity_collisions`: cada seção de entidades conta as entidades cuja classe sobrescreve `canBeCollidedWith` (barco e shulker no 1.21.1). Sem nenhuma no alcance, a consulta de colisão devolve a lista vazia do vanilla sem testar os mobs.
+>   - Exato: as mesmas seções, e entidades com `canCollideWith` próprio ou níveis com entidades de partes seguem o vanilla.
+>   - Fazenda com 360 mobs em 20×15: MSPT 18,3 → 16,6 ms (−9%).
+>   - Mobs soltos em 41×31: empate dentro da variação.
+> - Pendente: colisão com blocos, POI de aldeões e geração de mundo (70% dos workers na exploração).
 
 ## 7. O que não priorizar
 

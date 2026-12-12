@@ -10,7 +10,11 @@
     "TrackedEntityMixin",
     "UtilExecutorMixin",
     "BlockStateCacheMixin",
-    "StateHolderMixin"
+    "StateHolderMixin",
+    "CommonLevelAccessorCollisionMixin",
+    "EntitySectionCollisionMixin",
+    "LevelEntityGetterInvoker",
+    "LevelEntityGetterAdapterAccessor"
   ],
   "client": [
     "IntegratedServerMixin",
@@ -56,7 +60,10 @@
     "SectionCompilerTranslucentSortMixin",
     "RenderSectionTranslucentSortMixin",
     "CompiledSectionSortAccessor",
-    "LevelRendererTranslucentSortMixin"
+    "LevelRendererTranslucentSortMixin",
+    "VertexSortingRadixMixin",
+    "ModelCubeCornersMixin",
+    "ShaderInstanceSamplerLocationMixin"
   ],
   "injectors": {
     "defaultRequire": 1
