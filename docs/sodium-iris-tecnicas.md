@@ -181,15 +181,37 @@ Fica desligada quando Iris, Oculus ou ImmediatelyFast estão instalados.
 - Cada item vai para a camada mais tardia possível. Vértices de um tipo que caem em camadas diferentes são copiados à parte: a maior camada fica no lugar, e lá os copiados viram triângulos vazios.
 - O que a entidade desenha depois do texto da plaquinha (sombra, corpo do carrinho) é uma unidade própria.
 
-**Folga para a própria cabeça** (`-Ddirect.batchingTagSlack`, padrão 0,5). Vista de cima, a plaquinha encosta no topo da cabeça da própria entidade por alguns pixels (1 a 4 px num modelo geométrico da cena de bancada). Na ordem exata isso encadeia "plaquinha, entidade de trás, plaquinha dela..." e cada fileira vira uma camada. Pela mesma estimativa, a cena de bancada teria umas 9 camadas e perto de 270 draws em vez de ~36. Com a folga, a plaquinha ignora a própria entidade quando a sobreposição é uma faixa de até metade da altura dela. Esses poucos pixels da cabeça deixam de escurecer (o vanilla escurece) e a cena volta a 2 camadas. Com a plaquinha no meio da entidade (câmera bem de cima), a ordem continua exata. `0` é exato em tudo.
+**Folga para a própria cabeça** (`-Ddirect.batchingTagSlack`, padrão 0,5). Vista de cima, a plaquinha encosta no topo da cabeça da própria entidade por alguns pixels (1 a 4 px num modelo geométrico da cena de bancada). Na ordem exata isso encadeia "plaquinha, entidade de trás, plaquinha dela..." e cada fileira vira uma camada. Com a folga, a plaquinha ignora a própria entidade quando a sobreposição é uma faixa de até metade da altura dela. Esses poucos pixels da cabeça deixam de escurecer (o vanilla escurece). Com a plaquinha no meio da entidade (câmera bem de cima), a ordem continua exata. `0` é exato em tudo. No jogo, a folga sozinha não cortou camadas (veja a medição abaixo).
 
-**Chaves:** `-Ddirect.batchingTagOrder=false` volta ao lote anterior (plaquinhas depois de tudo); `-Ddirect.batchingTagSlack=0` deixa a ordem exata.
+**Sobreposição pelos triângulos** (`-Ddirect.batchingTagQuads`, ligada). O retângulo de uma entidade cobre cantos onde ela não desenha nada. Perto da borda da tela, uma perna ou um braço alto se inclina na perspectiva, e até o retângulo de um quad só cobre a inclinação toda. Agora uma entidade só conta como "debaixo" de uma plaquinha onde um dos dois triângulos de algum quad dela alcança o retângulo da plaquinha: primeiro pelo retângulo do quad, depois pelos eixos separadores do triângulo. A faixa da folga também é medida assim. Continua conservador: um triângulo que não alcança o retângulo não tem pixel em comum com a plaquinha.
+- Num modelo da cena de bancada (entidades como caixas de 1/16 de bloco, câmera e fileiras do `scenes.py`), a cadeia mais longa passava pela coluna da borda. O retângulo das entidades ali (a espada do suporte, o braço do enderman) alcançava a plaquinha do vizinho sem nenhum triângulo alcançar.
+- Com os triângulos, o modelo caiu de 6 para 5 camadas com a folga 0,5, e de 7 para 6 na ordem exata.
+- O que sobra são ligações reais: a plaquinha baixa de um mob pequeno aparece sobre a entidade alta da fileira da frente, e a cabeça erguida do cavalo fica debaixo da própria plaquinha.
+
+**Chaves:** `-Ddirect.batchingTagOrder=false` volta ao lote anterior (plaquinhas depois de tudo); `-Ddirect.batchingTagSlack=0` deixa a ordem exata; `-Ddirect.batchingTagQuads=false` volta ao retângulo inteiro de cada entidade.
+
+**Diagnóstico** (`-Ddirect.batchingDebug=true`, a cada 20 s): tempo de CPU por janela em camadas, por etapa (malhas e retângulos, camadas, divisão, desenhos), e a janela com mais camadas descrita passo a passo. Para cada passo da cadeia mais longa, o log mostra a regra que o liga, a entidade, a camada, o retângulo em pixels e as texturas.
 
 **Testes:**
 - `SeeThroughOrderTest`, pixel a pixel numa grade 24×24: 500 cenas sorteadas saem iguais ao vanilla na ordem exata (unidades embaralhadas dentro de cada camada), e a ordem antiga difere em mais da metade. Com a folga, só mudam pixels onde a plaquinha cobre a própria entidade. As fileiras da bancada dão 8 camadas na ordem exata e 2 com a folga. Também cobre subfases, decais e translúcidos.
+- Formas: outras 500 cenas com corpos de uma a três peças (um L, um T) continuam iguais ao vanilla com as formas, e com a folga só mudam pixels das peças da própria entidade. As formas nunca aumentam camadas nem arestas, e o caso do braço inclinado cai de 3 para 2 camadas. Uma mutação que ignora sobreposições finas de verdade quebra os três testes.
+- Triângulo contra retângulo: 20.000 casos sorteados, inclusive lascas inclinadas e triângulos degenerados. Nenhum perde um ponto amostrado dentro dos dois, e mais de mil cujos retângulos se cruzam são rejeitados. Uma mutação no eixo separador quebra o teste.
+- Na simulação local do `EntityBatching` com stubs, as 2.000 cenas continuam iguais ao vanilla com e sem os triângulos.
 - Verificação local, fora do repositório: o `EntityBatching` real rodou com stubs que se comportam como o 1.21.1 (buffers nativos, malhas, draws). Foram 2.000 cenas iguais ao vanilla na ordem exata, mais 600 de estresse (mais de 64 tipos, multidões densas). Cada quad saiu desenhado uma vez e sem corrupção, e nenhuma malha ficou aberta. O layout da bancada deu 36 draws na ordem exata e 8 com a folga, para 520 pedidos.
 
-**Medição no jogo:** pendente.
+**Medido (13/12/2026, UHD 630, GL, 1920×1080, cena `ents` do `scenes.py`: 8 fileiras de 20 entidades, 120 plaquinhas).**
+
+| | FPS | p99 (ms) | Draws por janela | Camadas | Luminância das plaquinhas |
+| --- | --- | --- | --- | --- | --- |
+| Sem lote (vanilla) | 36,2 / 35,7 | | | | 98,7 / 96,7 |
+| Lote antigo (`batchingTagOrder=false`) | 63,4 / 63,0 | 21,6 / 20,5 | 36 | 1 | 78,2 / 76,5 |
+| Camadas, folga 0,5 (`7dfaa1a`) | 52,0 / 51,7 | 25,1 / 25,3 | 125 | 8 | 98,4 / 97,5 |
+| Camadas, exato | 48,0 / 48,7 | | 167,5 | 8 | 98,7 / 97,2 |
+
+- A imagem ficou certa: diferença de pixels contra o vanilla no nível do ruído na ordem exata, e só na metade de baixo das plaquinhas (a faixa da própria cabeça) com a folga.
+- O ganho caiu de +76% para +44%. No Só DX12: +62%, +31% e +19%. Sem plaquinha na tela nada muda, porque a janela sem plaquinhas não passa pelas camadas.
+- As 8 camadas são as 8 fileiras, com e sem folga, então a cadeia não passa só pela própria cabeça. O exato custa 42 draws a mais por janela que a folga, nas mesmas 8 camadas, e perde 1,6 ms. Isso dá uns 15 µs por draw a mais na UHD 630, o que explica a maior parte da diferença para o lote antigo.
+- Depois disso (`62d2ed2`): a divisão em camadas passou a O(registros) e entrou o diagnóstico acima. A segunda medição, com a cadeia no log, está pendente.
 
 ### Ordem translúcida fixa (`sodium.translucent_sort`, ligada)
 

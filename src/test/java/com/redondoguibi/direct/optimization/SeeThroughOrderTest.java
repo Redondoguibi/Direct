@@ -19,8 +19,21 @@ import org.junit.jupiter.api.Test;
 class SeeThroughOrderTest {
     private static final int W = 24, H = 24;
 
-    /** One entity: an optional body (unit) and up to two tags (see-through part plus normal text after it). */
-    private record Group(int[] unit, float unitDepth, List<int[]> tags, List<int[]> texts, List<Float> textDepths) {}
+    /**
+     * One entity: an optional body (unit) and up to two tags (see-through part plus normal text after it). The body is
+     * its rectangle, or when {@code pieces} is set, those pieces inside it (the rectangle is then their bounding box).
+     */
+    private record Group(int[] unit, float unitDepth, List<int[]> tags, List<int[]> texts, List<Float> textDepths,
+                         List<int[]> pieces) {
+        Group(int[] unit, float unitDepth, List<int[]> tags, List<int[]> texts, List<Float> textDepths) {
+            this(unit, unitDepth, tags, texts, textDepths, null);
+        }
+
+        void paintUnit(Image image, int id) {
+            if (pieces == null) image.opaque(unit, unitDepth, id);
+            else for (int[] piece : pieces) image.opaque(piece, unitDepth, id);
+        }
+    }
 
     private static float ndc(int pixel, int size) { return (pixel + 0.5f) / size * 2f - 1f; }
 
@@ -68,6 +81,34 @@ class SeeThroughOrderTest {
         return groups;
     }
 
+    /** Like {@link #scene}, but each body is one to three pieces that need not fill their bounding box (an L, a T). */
+    private static List<Group> shapedScene(Random random) {
+        List<Group> groups = new ArrayList<>();
+        for (Group group : scene(random)) {
+            int[] unit = group.unit();
+            if (unit == null) {
+                groups.add(group);
+                continue;
+            }
+            List<int[]> pieces = new ArrayList<>();
+            int[] box = {W, H, -1, -1};
+            for (int k = 1 + random.nextInt(3); k > 0; k--) {
+                int x0 = unit[0] + random.nextInt(unit[2] - unit[0] + 1), y0 = unit[1] + random.nextInt(unit[3] - unit[1] + 1);
+                int x1 = x0 + random.nextInt(unit[2] - x0 + 1), y1 = y0 + random.nextInt(unit[3] - y0 + 1);
+                pieces.add(new int[] {x0, y0, x1, y1});
+                box = new int[] {Math.min(box[0], x0), Math.min(box[1], y0), Math.max(box[2], x1), Math.max(box[3], y1)};
+            }
+            groups.add(new Group(box, group.unitDepth(), group.tags(), group.texts(), group.textDepths(), pieces));
+        }
+        return groups;
+    }
+
+    private static int edges(SeeThroughOrder order) {
+        int sum = 0;
+        for (int rule = SeeThroughOrder.RULE_TAG_OVER_UNIT; rule <= SeeThroughOrder.RULE_OUTSIDE; rule++) sum += order.ruleCount(rule);
+        return sum;
+    }
+
     private static final class Image {
         final int[] color = new int[W * H];
         final float[] depth = new float[W * H];
@@ -96,7 +137,7 @@ class SeeThroughOrderTest {
         Image image = new Image();
         int id = 1;
         for (Group group : groups) {
-            if (group.unit() != null) image.opaque(group.unit(), group.unitDepth(), id);
+            if (group.unit() != null) group.paintUnit(image, id);
             id++;
             for (int t = 0; t < group.tags().size(); t++) {
                 image.seeThrough(group.tags().get(t), 1000 + id);
@@ -113,8 +154,24 @@ class SeeThroughOrderTest {
     }
 
     private static int[][] items(SeeThroughOrder order, List<Group> groups, float ownSlack) {
+        return items(order, groups, ownSlack, false);
+    }
+
+    /** With {@code shaped}, overlaps with tags go by the units' pieces ({@link SeeThroughOrder.UnitShapes}). */
+    private static int[][] items(SeeThroughOrder order, List<Group> groups, float ownSlack, boolean shaped) {
         order.reset();
         order.setOwnSlack(ownSlack);
+        List<List<int[]>> piecesOf = new ArrayList<>();
+        order.setUnitShapes(!shaped ? null : (unit, minX, minY, maxX, maxY) -> {
+            float bottom = Float.POSITIVE_INFINITY, top = Float.NEGATIVE_INFINITY;
+            for (int[] piece : piecesOf.get(unit)) {
+                float x0 = ndc(piece[0], W), y0 = ndc(piece[1], H), x1 = ndc(piece[2], W), y1 = ndc(piece[3], H);
+                if (x0 > maxX || minX > x1 || y0 > maxY || minY > y1) continue;
+                bottom = Math.min(bottom, Math.max(y0, minY));
+                top = Math.max(top, Math.min(y1, maxY));
+            }
+            return top >= bottom ? top - bottom : -1f;
+        });
         int[][] index = new int[groups.size()][];
         for (int g = 0; g < groups.size(); g++) {
             Group group = groups.get(g);
@@ -124,6 +181,8 @@ class SeeThroughOrderTest {
                 index[g][0] = order.addUnit(g, SeeThroughOrder.UNIT_SOLID);
                 rect(order, index[g][0], group.unit(), false);
             }
+            while (piecesOf.size() < order.size()) piecesOf.add(null);
+            if (group.unit() != null) piecesOf.set(index[g][0], group.pieces() != null ? group.pieces() : List.of(group.unit()));
             for (int t = 0; t < group.tags().size(); t++) {
                 int tag = order.addTag(g, SeeThroughOrder.POST_TRANSLUCENT);
                 rect(order, tag, group.tags().get(t), false);
@@ -145,7 +204,7 @@ class SeeThroughOrderTest {
                 Group group = groups.get(g);
                 final int unitId = id++;
                 if (group.unit() != null && slotKind == SeeThroughOrder.SLOT_UNITS && order.unitSlot(index[g][0]) == slot)
-                    draws.add(() -> image.opaque(group.unit(), group.unitDepth(), unitId));
+                    draws.add(() -> group.paintUnit(image, unitId));
                 for (int t = 0; t < group.tags().size(); t++) {
                     int tag = index[g][1 + t], tagId = id++, at = t;
                     if (slotKind == SeeThroughOrder.SLOT_SEE_THROUGH && order.seeThroughSlot(tag) == slot)
@@ -166,7 +225,7 @@ class SeeThroughOrderTest {
         Image image = new Image();
         int id = 1;
         for (Group group : groups) {
-            if (group.unit() != null) image.opaque(group.unit(), group.unitDepth(), id);
+            if (group.unit() != null) group.paintUnit(image, id);
             id += 1 + group.tags().size();
         }
         id = 1;
@@ -232,6 +291,146 @@ class SeeThroughOrderTest {
         }
         assertTrue(fewerLevels > 0, "the slack saves levels");
         assertTrue(changedPixels > 0, "the slack is visible in some pixel");
+    }
+
+    @Test
+    void unitShapesSkipEmptyCornersAndKeepEveryPixel() {
+        Random random = new Random(20261215);
+        SeeThroughOrder boxes = new SeeThroughOrder(), shaped = new SeeThroughOrder();
+        int fewerEdges = 0, fewerLevels = 0;
+        for (int scene = 0; scene < 500; scene++) {
+            List<Group> groups = shapedScene(random);
+            Image expected = vanilla(groups);
+            int[][] boxIndex = items(boxes, groups, 0f, false);
+            assertArrayEquals(expected.color, layered(groups, boxes, boxIndex, random).color, "rectangles, scene " + scene);
+            int[][] index = items(shaped, groups, 0f, true);
+            assertArrayEquals(expected.color, layered(groups, shaped, index, random).color, "shapes, scene " + scene);
+            // Shapes only drop constraints whose rectangles overlap in a corner no piece reaches.
+            assertTrue(shaped.levels() <= boxes.levels(), "scene " + scene);
+            assertTrue(edges(shaped) <= edges(boxes), "scene " + scene);
+            if (edges(shaped) < edges(boxes)) fewerEdges++;
+            if (shaped.levels() < boxes.levels()) fewerLevels++;
+        }
+        assertTrue(fewerEdges > 100, "shapes drop constraints in " + fewerEdges + " scenes");
+        assertTrue(fewerLevels > 0, "shapes save levels");
+    }
+
+    @Test
+    void withShapesTheOwnSlackStillOnlyChangesPixelsOfTheTagsOwnEntity() {
+        Random random = new Random(20261216);
+        SeeThroughOrder order = new SeeThroughOrder();
+        int changedPixels = 0;
+        for (int scene = 0; scene < 500; scene++) {
+            List<Group> groups = shapedScene(random);
+            int[][] index = items(order, groups, 0.5f, true);
+            Image expected = vanilla(groups);
+            Image actual = layered(groups, order, index, random);
+            boolean[] own = new boolean[W * H];
+            for (Group group : groups) {
+                if (group.unit() == null) continue;
+                for (int[] tag : group.tags()) {
+                    for (int[] u : group.pieces()) {
+                        for (int y = Math.max(u[1], tag[1]); y <= Math.min(u[3], tag[3]); y++)
+                            for (int x = Math.max(u[0], tag[0]); x <= Math.min(u[2], tag[2]); x++) own[y * W + x] = true;
+                    }
+                }
+            }
+            for (int p = 0; p < W * H; p++) {
+                if (expected.color[p] == actual.color[p]) continue;
+                changedPixels++;
+                assertTrue(own[p], "scene " + scene + ": pixel " + p % W + "," + p / W + " changed outside a tag over its own entity");
+            }
+        }
+        assertTrue(changedPixels > 0, "the slack is visible in some pixel");
+    }
+
+    @Test
+    void aLeaningLegsEmptyCornerDoesNotChainLevels() {
+        // Near the edge of the screen a tall leg leans in perspective: its rectangle spans the slant, so it reaches a
+        // later tag the leg never touches. Order: an earlier tag over the leg's foot, the leg, that later tag, and an
+        // entity behind the later tag. By rectangles: earlier tag, leg, later tag, entity behind = 3 levels.
+        SeeThroughOrder order = new SeeThroughOrder();
+        float[][][] pieces = new float[4][][];
+        int earlierTag = order.addTag(0, SeeThroughOrder.POST_TRANSLUCENT);
+        order.setRect(earlierTag, -0.95f, -0.50f, -0.80f, -0.45f);
+        int leg = order.addUnit(1, SeeThroughOrder.UNIT_SOLID);
+        order.setRect(leg, -0.90f, -0.60f, -0.78f, 0.30f);
+        pieces[leg] = new float[][] {{-0.90f, -0.60f, -0.86f, -0.30f}, {-0.86f, -0.30f, -0.82f, 0f}, {-0.82f, 0f, -0.78f, 0.30f}};
+        int laterTag = order.addTag(2, SeeThroughOrder.POST_TRANSLUCENT);
+        order.setRect(laterTag, -0.95f, 0.20f, -0.84f, 0.25f);
+        int behind = order.addUnit(3, SeeThroughOrder.UNIT_SOLID);
+        order.setRect(behind, -0.93f, 0.22f, -0.88f, 0.40f);
+        pieces[behind] = new float[][] {{-0.93f, 0.22f, -0.88f, 0.40f}};
+        order.solve();
+        assertEquals(3, order.levels());
+        assertEquals(SeeThroughOrder.RULE_UNIT_UNDER_TAG, order.causeRule(laterTag));
+
+        order.setUnitShapes((unit, minX, minY, maxX, maxY) -> {
+            float bottom = Float.POSITIVE_INFINITY, top = Float.NEGATIVE_INFINITY;
+            for (float[] piece : pieces[unit]) {
+                if (piece[0] > maxX || minX > piece[2] || piece[1] > maxY || minY > piece[3]) continue;
+                bottom = Math.min(bottom, Math.max(piece[1], minY));
+                top = Math.max(top, Math.min(piece[3], maxY));
+            }
+            return top >= bottom ? top - bottom : -1f;
+        });
+        order.solve();
+        assertEquals(2, order.levels(), "only the foot is under the earlier tag; nothing of the leg is under the later one");
+        assertTrue(order.level(leg) > order.level(earlierTag));
+        assertTrue(order.level(behind) > order.level(laterTag));
+        assertEquals(0, order.causeRule(laterTag));
+    }
+
+    @Test
+    void triangleAgainstRectangleNeverMissesAnOverlap() {
+        // Thin leaning triangles (a leg near the edge of the screen), degenerate ones and ordinary ones against random
+        // rectangles: any sample point inside both must be reported, and the test must also reject some triangles
+        // whose bounding box overlaps the rectangle.
+        Random random = new Random(20261217);
+        int refined = 0;
+        for (int round = 0; round < 20000; round++) {
+            float[] t = new float[6];
+            for (int k = 0; k < 6; k++) t[k] = random.nextFloat() * 2f - 1f;
+            if (round % 3 == 0) {
+                // a thin sliver along a slanted line
+                t[2] = t[0] + (t[4] - t[0]) * 0.5f + (random.nextFloat() - 0.5f) * 0.02f;
+                t[3] = t[1] + (t[5] - t[1]) * 0.5f + (random.nextFloat() - 0.5f) * 0.02f;
+            } else if (round % 7 == 0) {
+                t[2] = t[0];
+                t[3] = t[1];
+            }
+            float x0 = random.nextFloat() * 2f - 1f, y0 = random.nextFloat() * 2f - 1f;
+            float x1 = x0 + random.nextFloat() * 0.5f, y1 = y0 + random.nextFloat() * 0.3f;
+            boolean reported = SeeThroughOrder.triangleTouchesRect(t[0], t[1], t[2], t[3], t[4], t[5], x0, y0, x1, y1);
+            boolean sampled = false;
+            for (int i = 0; i <= 40 && !sampled; i++) {
+                for (int j = 0; j <= 40 && !sampled; j++) {
+                    float px = x0 + (x1 - x0) * i / 40f, py = y0 + (y1 - y0) * j / 40f;
+                    sampled = inside(t, px, py);
+                }
+            }
+            if (sampled) assertTrue(reported, "round " + round + ": missed an overlap");
+            boolean boxes = Math.max(t[0], Math.max(t[2], t[4])) >= x0 && Math.min(t[0], Math.min(t[2], t[4])) <= x1
+                    && Math.max(t[1], Math.max(t[3], t[5])) >= y0 && Math.min(t[1], Math.min(t[3], t[5])) <= y1;
+            if (boxes && !reported) refined++;
+        }
+        assertTrue(refined > 1000, "rejected " + refined + " triangles whose box overlaps");
+    }
+
+    /**
+     * Whether a point is inside a triangle or on its edges (with a tiny tolerance for rounding). The bounding box check
+     * keeps degenerate triangles (segments) to their own extent instead of their whole line.
+     */
+    private static boolean inside(float[] t, float px, float py) {
+        float e0 = 1e-6f;
+        if (px < Math.min(t[0], Math.min(t[2], t[4])) - e0 || px > Math.max(t[0], Math.max(t[2], t[4])) + e0) return false;
+        if (py < Math.min(t[1], Math.min(t[3], t[5])) - e0 || py > Math.max(t[1], Math.max(t[3], t[5])) + e0) return false;
+        float d1 = (px - t[2]) * (t[1] - t[3]) - (t[0] - t[2]) * (py - t[3]);
+        float d2 = (px - t[4]) * (t[3] - t[5]) - (t[2] - t[4]) * (py - t[5]);
+        float d3 = (px - t[0]) * (t[5] - t[1]) - (t[4] - t[0]) * (py - t[1]);
+        float e = 1e-6f;
+        boolean negative = d1 < -e || d2 < -e || d3 < -e, positive = d1 > e || d2 > e || d3 > e;
+        return !(negative && positive);
     }
 
     @Test

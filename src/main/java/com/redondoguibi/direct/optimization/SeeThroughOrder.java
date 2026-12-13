@@ -32,8 +32,22 @@ import java.util.Arrays;
  * own entity's head by a few pixels. {@link #setOwnSlack(float)} lets a tag ignore its own entity when they overlap by
  * a band no taller than that fraction of the tag: those few pixels of the head are then not darkened (vanilla darkens
  * them), and the chain, with its levels, is gone. Zero keeps the exact order.
+ *
+ * <p>A unit's rectangle covers corners its geometry never reaches (a tall leg seen near the edge of the screen leans
+ * in perspective, so its rectangle spans the whole slant). With {@link #setUnitShapes(UnitShapes)}, an overlap with a
+ * tag only counts where one of the unit's primitives reaches the tag's rectangle, which is still conservative.
  */
 public final class SeeThroughOrder {
+    /** Finer geometry of units than their rectangle: what their primitives cover. */
+    public interface UnitShapes {
+        /**
+         * The height of the band where the primitives of {@code unit} overlap the rectangle (normalized device
+         * coordinates), from the lowest to the highest overlap, or a negative number when none overlaps it. Only asked
+         * for when the unit's rectangle overlaps it; returning the rectangles' own overlap band is always correct.
+         */
+        float overlapBand(int unit, float minX, float minY, float maxX, float maxY);
+    }
+
     public static final int UNIT = 0, TAG = 1;
     /** Unit flags: has opaque or decal geometry; has translucent geometry; is outside any entity (kept in order). */
     public static final int UNIT_SOLID = 1, UNIT_TRANSLUCENT = 2, OUTSIDE = 4;
@@ -71,6 +85,7 @@ public final class SeeThroughOrder {
     private final int[][] cellItems = new int[CELLS * CELLS][];
     private final int[] cellCount = new int[CELLS * CELLS];
 
+    private UnitShapes shapes;
     private int levels;
     private int[] subPhases = new int[4], slotBase = new int[4];
     private int slots;
@@ -81,6 +96,9 @@ public final class SeeThroughOrder {
      * height (see-through part, or text), before the tag has to follow that entity; 0 (the default) is exact.
      */
     public void setOwnSlack(float fraction) { ownSlack = Math.max(0f, fraction); }
+
+    /** Finer unit geometry for overlaps with tags (null: the units' rectangles). */
+    public void setUnitShapes(UnitShapes unitShapes) { shapes = unitShapes; }
 
     public void reset() {
         count = 0;
@@ -148,6 +166,29 @@ public final class SeeThroughOrder {
         into[at + 1] = minY;
         into[at + 2] = maxX;
         into[at + 3] = maxY;
+    }
+
+    /**
+     * Whether triangle (a, b, c) and rectangle [x0, x1] x [y0, y1] share a point (touching counts), by separating axes:
+     * the rectangle's two axes and the triangle's three edge normals. Degenerate triangles count as touching whenever
+     * their bounding box does, so the answer never misses a real overlap.
+     */
+    static boolean triangleTouchesRect(float ax, float ay, float bx, float by, float cx, float cy, float x0, float y0, float x1, float y1) {
+        if (Math.max(ax, Math.max(bx, cx)) < x0 || Math.min(ax, Math.min(bx, cx)) > x1) return false;
+        if (Math.max(ay, Math.max(by, cy)) < y0 || Math.min(ay, Math.min(by, cy)) > y1) return false;
+        return !separates(ax, ay, bx, by, cx, cy, x0, y0, x1, y1) && !separates(bx, by, cx, cy, ax, ay, x0, y0, x1, y1)
+                && !separates(cx, cy, ax, ay, bx, by, x0, y0, x1, y1);
+    }
+
+    /** Whether the line through edge (p, q) leaves the whole rectangle strictly on the side away from corner r. */
+    private static boolean separates(float px, float py, float qx, float qy, float rx, float ry, float x0, float y0, float x1, float y1) {
+        float nx = qy - py, ny = px - qx;
+        float side = nx * (rx - px) + ny * (ry - py);
+        float c0 = nx * (x0 - px) + ny * (y0 - py), c1 = nx * (x1 - px) + ny * (y0 - py);
+        float c2 = nx * (x0 - px) + ny * (y1 - py), c3 = nx * (x1 - px) + ny * (y1 - py);
+        if (side > 0f) return Math.max(Math.max(c0, c1), Math.max(c2, c3)) < 0f;
+        if (side < 0f) return Math.min(Math.min(c0, c1), Math.min(c2, c3)) > 0f;
+        return false;
     }
 
     static boolean overlap(float[] a, int i, float[] b, int j) {
@@ -258,33 +299,45 @@ public final class SeeThroughOrder {
         if (kind[i] == TAG) {
             if (kind[j] == UNIT) {
                 rule = RULE_TAG_OVER_UNIT;
-                return overlap(rect, i, rect, j) ? 1 : -1;
+                return band(j, rect, i) >= 0f ? 1 : -1;
             }
             rule = RULE_TAGS;
             return overlap(rect, j, rect, i) || overlap(rect, j, after, i) || overlap(after, j, rect, i) ? 0 : -1;
         }
         if (kind[j] == TAG) {
             boolean own = group[i] == group[j];
-            if (overlap(rect, i, rect, j)) {
-                if (!(own && thin(rect, i, rect, j))) {
+            float under = band(i, rect, j);
+            if (under >= 0f) {
+                if (!(own && thin(under, rect, j))) {
                     rule = RULE_UNIT_UNDER_TAG;
                     return 0;
                 }
                 relaxedOwn++;
             }
             rule = RULE_UNIT_UNDER_TEXT;
-            return (flags[i] & UNIT_SOLID) != 0 && (flags[j] & POST_TRANSLUCENT) != 0 && overlap(rect, i, after, j)
-                    && !(own && thin(rect, i, after, j)) ? 0 : -1;
+            if ((flags[i] & UNIT_SOLID) == 0 || (flags[j] & POST_TRANSLUCENT) == 0) return -1;
+            float text = band(i, after, j);
+            return text >= 0f && !(own && thin(text, after, j)) ? 0 : -1;
         }
         rule = RULE_TRANSLUCENT;
         return (flags[j] & UNIT_TRANSLUCENT) != 0 && overlap(rect, i, rect, j) ? 0 : -1;
     }
 
-    /** Whether rectangle {@code a[i]} covers {@code b[j]} only in a band within {@link #ownSlack} of its height. */
-    private boolean thin(float[] a, int i, float[] b, int j) {
+    /**
+     * Height of the band where unit {@code u} overlaps rectangle {@code b[j]} (by its shape when there is one), or a
+     * negative number when it does not.
+     */
+    private float band(int u, float[] b, int j) {
+        if (!overlap(rect, u, b, j)) return -1f;
+        int p = u * 4, q = j * 4;
+        if (shapes != null) return shapes.overlapBand(u, b[q], b[q + 1], b[q + 2], b[q + 3]);
+        return Math.min(rect[p + 3], b[q + 3]) - Math.max(rect[p + 1], b[q + 1]);
+    }
+
+    /** Whether an overlap band is within {@link #ownSlack} of the height of rectangle {@code b[j]}. */
+    private boolean thin(float band, float[] b, int j) {
         if (ownSlack <= 0f) return false;
-        int p = i * 4, q = j * 4;
-        float band = Math.min(a[p + 3], b[q + 3]) - Math.max(a[p + 1], b[q + 1]);
+        int q = j * 4;
         return band <= ownSlack * (b[q + 3] - b[q + 1]);
     }
 

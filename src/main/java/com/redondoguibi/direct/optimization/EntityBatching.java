@@ -53,8 +53,11 @@ import net.minecraft.client.renderer.RenderType;
  * apart (the largest layer stays in place, the copied vertices become empty triangles there). What an entity draws
  * after its tag's text (its shadow, a minecart's body) is a unit of its own. A tag may ignore its own entity when they
  * overlap by a thin band ({@code -Ddirect.batchingTagSlack}, a fraction of the tag's height, 0.5 by default; 0 is
- * exact): otherwise rows of named mobs seen from above chain every row into a layer of its own.
- * {@code -Ddirect.batchingTagOrder=false} goes back to drawing the tags after every entity.
+ * exact): otherwise rows of named mobs seen from above chain every row into a layer of its own. An entity only counts
+ * as under a tag where a triangle of one of its quads reaches the tag's rectangle, not anywhere in its own rectangle (a
+ * leg leaning in perspective near the edge of the screen spans a wide rectangle); {@code -Ddirect.batchingTagQuads=false}
+ * goes back to whole rectangles. {@code -Ddirect.batchingTagOrder=false} goes back to drawing the tags after every
+ * entity.
  */
 public final class EntityBatching {
     static final int OPAQUE = 0, DECAL = 1, TRANSLUCENT = 2, SEE_THROUGH = 3, NOT_BATCHED = -1;
@@ -64,6 +67,7 @@ public final class EntityBatching {
     private static final boolean DEBUG = Boolean.getBoolean("direct.batchingDebug");
     private static final boolean TAG_ORDER = !"false".equalsIgnoreCase(System.getProperty("direct.batchingTagOrder"));
     private static final float TAG_SLACK = slack(System.getProperty("direct.batchingTagSlack"));
+    private static final boolean TAG_QUADS = !"false".equalsIgnoreCase(System.getProperty("direct.batchingTagQuads"));
     private static final int ROLE_UNIT = 0, ROLE_SEE_THROUGH = 1, ROLE_AFTER = 2;
     private static final int PHASE_NONE = 0, PHASE_START = 1, PHASE_UNIT = 2, PHASE_TAG = 3, PHASE_AFTER = 4;
 
@@ -96,12 +100,23 @@ public final class EntityBatching {
     /** Layered windows: each record's slot, records grouped per batch and see-through records grouped per slot. */
     private static int[] recordSlot = new int[256], byBatch = new int[256], bySlot = new int[256];
     private static int[] batchStart = new int[MAX_PENDING_TYPES + 2], slotStart = new int[64];
+    /**
+     * Layered windows, unit shapes: each unit record's rectangle and quads (a range of {@code quadBox}), with the
+     * margins applied, and each unit's records as a list ({@code itemFirstRecord}, {@code recordNext}).
+     */
+    private static float[] recordBox = new float[256 * 4], quadBox = new float[4096 * 4];
+    private static int[] recordQuadFrom = new int[256], recordQuadTo = new int[256], recordNext = new int[256];
+    private static int[] itemFirstRecord = new int[64];
+    private static int quadCount;
+    /** Layered windows: the projection used for the rectangles (rows 0, 1 and 3 of projection x model-view). */
+    private static float c00, c01, c03, c10, c11, c13, c20, c21, c23, c30, c31, c33;
     /** Diagnostics: the window with the most layers since the last report, described. */
     private static int worstLevels;
     private static String worstChain;
 
     static {
         tags.setOwnSlack(TAG_SLACK);
+        if (TAG_QUADS) tags.setUnitShapes(EntityBatching::overlapBand);
     }
 
     static float slack(String value) {
@@ -404,19 +419,37 @@ public final class EntityBatching {
             emptyRect(afterBox, i);
         }
         Matrix4f clip = new Matrix4f(RenderSystem.getProjectionMatrix()).mul(RenderSystem.getModelViewMatrix());
+        c00 = clip.m00(); c01 = clip.m01(); c03 = clip.m03(); c10 = clip.m10(); c11 = clip.m11(); c13 = clip.m13();
+        c20 = clip.m20(); c21 = clip.m21(); c23 = clip.m23(); c30 = clip.m30(); c31 = clip.m31(); c33 = clip.m33();
         var window = Minecraft.getInstance().getWindow();
         int width = Math.max(1, window.getWidth()), height = Math.max(1, window.getHeight());
         // The lines shader widens each line by half its width on each side (2.5 pixels wide at 1080p, more above).
         float linePixels = Math.max(2.5f, width / 1920f * 2.5f) * 0.5f + 1f;
+        // Half a pixel of margin for rounding: a pixel is drawn only if its centre lies inside a primitive.
+        float marginX = 1f / width, marginY = 1f / height;
+        if (recordBox.length < records * 4) {
+            int size = recordBatch.length;
+            recordBox = new float[size * 4];
+            recordQuadFrom = new int[size];
+            recordQuadTo = new int[size];
+            recordNext = new int[size];
+        }
+        if (itemFirstRecord.length < items) itemFirstRecord = new int[items * 2];
+        Arrays.fill(itemFirstRecord, 0, items, -1);
+        quadCount = 0;
         for (int r = 0; r < records; r++) {
             Batch batch = recordBatch[r];
             if (batch.mesh == null || recordItem[r] < 0) continue;
-            float extra = batch.lines ? linePixels : 0f;
-            grow(recordRole[r] == ROLE_AFTER ? afterBox : box, recordItem[r], batch, recordStart[r], recordEnd[r], clip,
-                    extra * 2f / width, extra * 2f / height);
+            float extraX = batch.lines ? linePixels * 2f / width : 0f, extraY = batch.lines ? linePixels * 2f / height : 0f;
+            if (recordRole[r] == ROLE_UNIT) {
+                growUnit(r, batch, clip, extraX, extraY, marginX, marginY);
+                recordNext[r] = itemFirstRecord[recordItem[r]];
+                itemFirstRecord[recordItem[r]] = r;
+            } else {
+                grow(recordRole[r] == ROLE_AFTER ? afterBox : box, recordItem[r], batch, recordStart[r], recordEnd[r], clip,
+                        extraX, extraY);
+            }
         }
-        // Half a pixel of margin for rounding: a pixel is drawn only if its centre lies inside a primitive.
-        float marginX = 1f / width, marginY = 1f / height;
         for (int i = 0; i < items; i++) {
             int at = i * 4;
             if (box[at] <= box[at + 2]) tags.setRect(i, box[at] - marginX, box[at + 1] - marginY, box[at + 2] + marginX, box[at + 3] + marginY);
@@ -696,6 +729,123 @@ public final class EntityBatching {
         rects[at + 2] = Math.max(rects[at + 2], maxX + extraX);
         rects[at + 3] = Math.max(rects[at + 3], maxY + extraY);
     }
+
+    /**
+     * A unit's record: grows its item's rectangle like {@link #grow} and keeps the record's own rectangle and, for
+     * quads, every quad's rectangle (both with the rounding margin) for {@link #overlapBand}.
+     */
+    private static void growUnit(int r, Batch batch, Matrix4f clip, float extraX, float extraY, float marginX, float marginY) {
+        int item = recordItem[r], at = r * 4, itemAt = item * 4;
+        recordQuadFrom[r] = recordQuadTo[r] = quadCount;
+        VertexFormat format = batch.type.format();
+        int position = format.getOffset(VertexFormatElement.POSITION);
+        if (box[itemAt] == Float.NEGATIVE_INFINITY || position < 0) {
+            // Already the whole screen, or no position to tell: the record covers everything.
+            fullRect(recordBox, at);
+            fullRect(box, itemAt);
+            return;
+        }
+        int start = recordStart[r], end = recordEnd[r], stride = format.getVertexSize();
+        boolean quads = TAG_QUADS && batch.type.mode() == VertexFormat.Mode.QUADS && start % 4 == 0 && end % 4 == 0;
+        int q = quadCount * 4;
+        if (quads && quadBox.length < q + (end - start)) quadBox = Arrays.copyOf(quadBox, Math.max(quadBox.length * 2, q + (end - start)));
+        long address = batch.base + (long) start * stride + position;
+        float m00 = clip.m00(), m01 = clip.m01(), m03 = clip.m03(), m10 = clip.m10(), m11 = clip.m11(), m13 = clip.m13();
+        float m20 = clip.m20(), m21 = clip.m21(), m23 = clip.m23(), m30 = clip.m30(), m31 = clip.m31(), m33 = clip.m33();
+        float minX = Float.POSITIVE_INFINITY, minY = Float.POSITIVE_INFINITY, maxX = Float.NEGATIVE_INFINITY, maxY = Float.NEGATIVE_INFINITY;
+        float qMinX = Float.POSITIVE_INFINITY, qMinY = Float.POSITIVE_INFINITY, qMaxX = Float.NEGATIVE_INFINITY, qMaxY = Float.NEGATIVE_INFINITY;
+        for (int v = start; v < end; v++, address += stride) {
+            float x = MemoryUtil.memGetFloat(address), y = MemoryUtil.memGetFloat(address + 4), z = MemoryUtil.memGetFloat(address + 8);
+            float w = m03 * x + m13 * y + m23 * z + m33;
+            if (!(w > 1e-4f)) {
+                fullRect(recordBox, at);
+                fullRect(box, itemAt);
+                return;
+            }
+            float inverse = 1f / w;
+            float sx = (m00 * x + m10 * y + m20 * z + m30) * inverse, sy = (m01 * x + m11 * y + m21 * z + m31) * inverse;
+            if (sx < minX) minX = sx;
+            if (sx > maxX) maxX = sx;
+            if (sy < minY) minY = sy;
+            if (sy > maxY) maxY = sy;
+            if (!quads) continue;
+            if (sx < qMinX) qMinX = sx;
+            if (sx > qMaxX) qMaxX = sx;
+            if (sy < qMinY) qMinY = sy;
+            if (sy > qMaxY) qMaxY = sy;
+            if (((v - start) & 3) == 3) {
+                quadBox[q] = qMinX - extraX - marginX;
+                quadBox[q + 1] = qMinY - extraY - marginY;
+                quadBox[q + 2] = qMaxX + extraX + marginX;
+                quadBox[q + 3] = qMaxY + extraY + marginY;
+                q += 4;
+                qMinX = qMinY = Float.POSITIVE_INFINITY;
+                qMaxX = qMaxY = Float.NEGATIVE_INFINITY;
+            }
+        }
+        if (quads) recordQuadTo[r] = quadCount = q / 4;
+        if (!(minX <= maxX && minY <= maxY)) {
+            emptyRect(recordBox, r);
+            return;
+        }
+        recordBox[at] = minX - extraX - marginX;
+        recordBox[at + 1] = minY - extraY - marginY;
+        recordBox[at + 2] = maxX + extraX + marginX;
+        recordBox[at + 3] = maxY + extraY + marginY;
+        box[itemAt] = Math.min(box[itemAt], minX - extraX);
+        box[itemAt + 1] = Math.min(box[itemAt + 1], minY - extraY);
+        box[itemAt + 2] = Math.max(box[itemAt + 2], maxX + extraX);
+        box[itemAt + 3] = Math.max(box[itemAt + 3], maxY + extraY);
+    }
+
+    /**
+     * {@link SeeThroughOrder.UnitShapes}: the band where a unit's quads (or its records' rectangles, for other
+     * primitives) overlap a rectangle, from the lowest to the highest overlap; negative when none does. A quad whose
+     * rectangle overlaps is checked as the two triangles it is drawn as: a tall quad leaning in perspective has a wide
+     * rectangle but covers only a slanted strip of it.
+     */
+    private static float overlapBand(int unit, float minX, float minY, float maxX, float maxY) {
+        float bottom = Float.POSITIVE_INFINITY, top = Float.NEGATIVE_INFINITY;
+        for (int r = unit < itemFirstRecord.length ? itemFirstRecord[unit] : -1; r >= 0; r = recordNext[r]) {
+            int at = r * 4;
+            if (recordBox[at] > maxX || minX > recordBox[at + 2] || recordBox[at + 1] > maxY || minY > recordBox[at + 3]) continue;
+            int from = recordQuadFrom[r] * 4, to = recordQuadTo[r] * 4;
+            if (from == to) {
+                bottom = Math.min(bottom, Math.max(recordBox[at + 1], minY));
+                top = Math.max(top, Math.min(recordBox[at + 3], maxY));
+                continue;
+            }
+            for (int k = from; k < to; k += 4) {
+                if (quadBox[k] > maxX || minX > quadBox[k + 2] || quadBox[k + 1] > maxY || minY > quadBox[k + 3]) continue;
+                if (!quadTouches(r, (k - from) / 4, minX, minY, maxX, maxY)) continue;
+                bottom = Math.min(bottom, Math.max(quadBox[k + 1], minY));
+                top = Math.max(top, Math.min(quadBox[k + 3], maxY));
+            }
+        }
+        return top >= bottom ? top - bottom : -1f;
+    }
+
+    /**
+     * Whether quad {@code q} of unit record {@code r} (its vertices projected again, as in {@link #growUnit}) reaches a
+     * rectangle that already has the rounding margin: either of its triangles (0, 1, 2) and (0, 2, 3).
+     */
+    private static boolean quadTouches(int r, int q, float minX, float minY, float maxX, float maxY) {
+        Batch batch = recordBatch[r];
+        VertexFormat format = batch.type.format();
+        int stride = format.getVertexSize();
+        long address = batch.base + (long) (recordStart[r] + 4 * q) * stride + format.getOffset(VertexFormatElement.POSITION);
+        float[] p = corners;
+        for (int v = 0; v < 4; v++, address += stride) {
+            float x = MemoryUtil.memGetFloat(address), y = MemoryUtil.memGetFloat(address + 4), z = MemoryUtil.memGetFloat(address + 8);
+            float inverse = 1f / (c03 * x + c13 * y + c23 * z + c33);
+            p[2 * v] = (c00 * x + c10 * y + c20 * z + c30) * inverse;
+            p[2 * v + 1] = (c01 * x + c11 * y + c21 * z + c31) * inverse;
+        }
+        return SeeThroughOrder.triangleTouchesRect(p[0], p[1], p[2], p[3], p[4], p[5], minX, minY, maxX, maxY)
+                || SeeThroughOrder.triangleTouchesRect(p[0], p[1], p[4], p[5], p[6], p[7], minX, minY, maxX, maxY);
+    }
+
+    private static final float[] corners = new float[8];
 
     private static void release(ByteBufferBuilder bytes) {
         // Layered windows use a copy buffer per extra slot of a type: keep room for about two per type.
