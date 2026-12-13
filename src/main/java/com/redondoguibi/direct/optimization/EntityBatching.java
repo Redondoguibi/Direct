@@ -58,6 +58,9 @@ import net.minecraft.client.renderer.RenderType;
  * leg leaning in perspective near the edge of the screen spans a wide rectangle); {@code -Ddirect.batchingTagQuads=false}
  * goes back to whole rectangles. {@code -Ddirect.batchingTagOrder=false} goes back to drawing the tags after every
  * entity.
+ *
+ * <p>Between the draws of a window the program and textures stay bound and repeated uniforms, sampler units and
+ * texture filters are not sent again ({@link BatchedDrawState}; {@code -Ddirect.batchingKeepState=false} sends them).
  */
 public final class EntityBatching {
     static final int OPAQUE = 0, DECAL = 1, TRANSLUCENT = 2, SEE_THROUGH = 3, NOT_BATCHED = -1;
@@ -350,6 +353,7 @@ public final class EntityBatching {
         try {
             if (anyTag) drawLayered(sequence);
             else drawPlain(sequence);
+            BatchedDrawState.end();
         } catch (RuntimeException exception) {
             // Never leave the game without entities: vanilla takes over for the rest of the session.
             broken = true;
@@ -357,6 +361,11 @@ public final class EntityBatching {
             Direct.LOGGER.error("Direct batched entity rendering disabled after a draw failed", exception);
             throw exception;
         } finally {
+            try {
+                BatchedDrawState.end();
+            } catch (RuntimeException ignored) {
+                // Already reported above; the buffers below must still go back.
+            }
             for (Batch batch : pending.values()) {
                 // Only after a failure is anything left: drop its vertices.
                 if (batch.mesh != null) batch.mesh.close();
@@ -378,6 +387,7 @@ public final class EntityBatching {
     }
 
     private static void drawPlain(List<RenderType> sequence) {
+        BatchedDrawState.begin();
         for (RenderType type : sequence) {
             Batch batch = pending.remove(type);
             if (batch == null) continue;
@@ -500,7 +510,8 @@ public final class EntityBatching {
                 drawing = System.nanoTime();
                 nanosSplit += drawing - splitting;
             }
-            // 5. Draw slot by slot.
+            // 5. Draw slot by slot, keeping the GL state the draws share (BatchedDrawState).
+            BatchedDrawState.begin();
             for (int slot = 0; slot < slots; slot++) {
                 if (tags.slotKind(slot) == SeeThroughOrder.SLOT_SEE_THROUGH) {
                     List<Chunk> list = chunks.get(slot);
@@ -866,6 +877,14 @@ public final class EntityBatching {
                     nanosRects * per, nanosSolve * per, nanosSplit * per, nanosDraw * per));
         }
         if (worstChain != null) Direct.LOGGER.info("Direct batched entities, longest chain of layers: {}", worstChain);
+        if (BatchedDrawState.ENABLED) {
+            Direct.LOGGER.info("Direct batched entities, GL state kept between draws: {} uniform uploads skipped ({} sent),"
+                            + " {} sampler units skipped, {} shader clears postponed, {} texture filters skipped",
+                    BatchedDrawState.uniformsSkipped, BatchedDrawState.uniformsSent, BatchedDrawState.unitsSkipped,
+                    BatchedDrawState.clearsHeld, BatchedDrawState.filtersSkipped);
+            BatchedDrawState.uniformsSkipped = BatchedDrawState.uniformsSent = BatchedDrawState.unitsSkipped = 0;
+            BatchedDrawState.clearsHeld = BatchedDrawState.filtersSkipped = 0;
+        }
         windowDraws = windowUses = windows = barriers = layeredWindows = layers = copiedVertices = emptiedVertices = 0;
         nanosRects = nanosSolve = nanosSplit = nanosDraw = 0;
         worstLevels = 0;

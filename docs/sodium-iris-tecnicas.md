@@ -187,16 +187,31 @@ Fica desligada quando Iris, Oculus ou ImmediatelyFast estão instalados.
 - Num modelo da cena de bancada (entidades como caixas de 1/16 de bloco, câmera e fileiras do `scenes.py`), a cadeia mais longa passava pela coluna da borda. O retângulo das entidades ali (a espada do suporte, o braço do enderman) alcançava a plaquinha do vizinho sem nenhum triângulo alcançar.
 - Com os triângulos, o modelo caiu de 6 para 5 camadas com a folga 0,5, e de 7 para 6 na ordem exata.
 - O que sobra são ligações reais: a plaquinha baixa de um mob pequeno aparece sobre a entidade alta da fileira da frente, e a cabeça erguida do cavalo fica debaixo da própria plaquinha.
+- Dividir o fundo da plaquinha em pedaços (de 1×2 até 16×4, e cada letra à parte) não resolve: no modelo, só tira mais uma camada. O que sobra passa por pixels em que a cabeça da própria entidade fica na frente da entidade de trás. Só a profundidade de cada pixel cortaria essa ligação, e isso a CPU não sabe.
 
-**Chaves:** `-Ddirect.batchingTagOrder=false` volta ao lote anterior (plaquinhas depois de tudo); `-Ddirect.batchingTagSlack=0` deixa a ordem exata; `-Ddirect.batchingTagQuads=false` volta ao retângulo inteiro de cada entidade.
+**Estado GL mantido entre os draws do lote** (`-Ddirect.batchingKeepState`, ligada). Como as camadas não caem muito, o custo de cada draw é o que pesa. No vanilla, cada `RenderType.draw`:
+- termina com `ShaderInstance.clear`, que liga o programa 0 e desliga as texturas do shader;
+- começa ligando tudo de novo;
+- reenvia todos os uniforms (o `Uniform.upload` ignora a própria marca de "sujo"), a unidade de cada sampler e os dois filtros da textura (`AbstractTexture.setFilter`).
 
-**Diagnóstico** (`-Ddirect.batchingDebug=true`, a cada 20 s): tempo de CPU por janela em camadas, por etapa (malhas e retângulos, camadas, divisão, desenhos), e a janela com mais camadas descrita passo a passo. Para cada passo da cadeia mais longa, o log mostra a regra que o liga, a entidade, a camada, o retângulo em pixels e as texturas.
+Os draws de uma janela do lote vêm um atrás do outro, sem nada no meio, e numa janela em camadas os mesmos programas e texturas voltam a cada camada. Dentro da janela:
+- o `clear` espera o fim da janela, e então cada shader usado é limpo uma vez. Um draw com o mesmo programa do anterior não liga nada, e a textura que já está na unidade fica lá;
+- um uniform só vai ao driver quando o valor muda em relação ao que a janela já mandou para aquele programa;
+- a unidade de cada sampler vai uma vez por programa;
+- os filtros de cada textura vão uma vez (a textura continua sendo ligada, como no vanilla).
+
+O GL guarda os uniforms por programa e os filtros por textura, e nada além desses draws roda até a janela acabar. Então o driver termina no mesmo estado do vanilla: só as chamadas repetidas somem. Qualquer envio fora do `apply` (o deslocamento de chunk, efeitos de pós-processamento, outros mods) apaga a memória do uniform, e cada janela começa mandando tudo de novo. Os três mixins só entram com o lote ligado.
+
+**Chaves:** `-Ddirect.batchingTagOrder=false` volta ao lote anterior (plaquinhas depois de tudo); `-Ddirect.batchingTagSlack=0` deixa a ordem exata; `-Ddirect.batchingTagQuads=false` volta ao retângulo inteiro de cada entidade; `-Ddirect.batchingKeepState=false` volta às chamadas GL do vanilla em cada draw do lote.
+
+**Diagnóstico** (`-Ddirect.batchingDebug=true`, a cada 20 s): tempo de CPU por janela em camadas, por etapa (malhas e retângulos, camadas, divisão, desenhos), e a janela com mais camadas descrita passo a passo. Para cada passo da cadeia mais longa, o log mostra a regra que o liga, a entidade, a camada, o retângulo em pixels e as texturas. Uma linha conta os uniforms, unidades, `clear` e filtros que não foram repetidos.
 
 **Testes:**
 - `SeeThroughOrderTest`, pixel a pixel numa grade 24×24: 500 cenas sorteadas saem iguais ao vanilla na ordem exata (unidades embaralhadas dentro de cada camada), e a ordem antiga difere em mais da metade. Com a folga, só mudam pixels onde a plaquinha cobre a própria entidade. As fileiras da bancada dão 8 camadas na ordem exata e 2 com a folga. Também cobre subfases, decais e translúcidos.
 - Formas: outras 500 cenas com corpos de uma a três peças (um L, um T) continuam iguais ao vanilla com as formas, e com a folga só mudam pixels das peças da própria entidade. As formas nunca aumentam camadas nem arestas, e o caso do braço inclinado cai de 3 para 2 camadas. Uma mutação que ignora sobreposições finas de verdade quebra os três testes.
 - Triângulo contra retângulo: 20.000 casos sorteados, inclusive lascas inclinadas e triângulos degenerados. Nenhum perde um ponto amostrado dentro dos dois, e mais de mil cujos retângulos se cruzam são rejeitados. Uma mutação no eixo separador quebra o teste.
 - Na simulação local do `EntityBatching` com stubs, as 2.000 cenas continuam iguais ao vanilla com e sem os triângulos.
+- `BatchedDrawStateTest`: um modelo das chamadas do vanilla por draw (`setFilter`, `apply`, draw, `clear`) e do estado que o driver guarda (programa ligado, uniforms por programa, textura por unidade, filtros por textura). Em 400 quadros sorteados, com draws do vanilla antes e depois da janela, cada draw vê o mesmo estado que no vanilla, o estado final é o mesmo e as chamadas do modelo caem para 38%. Outras 200 rodadas mudam o GL por fora entre duas janelas: o vanilla do meio e a segunda janela mandam tudo de novo. Mutações (comparar sem os valores, não guardar o shader, reaproveitar entre janelas, ignorar se a janela está aberta) quebram os testes.
 - Verificação local, fora do repositório: o `EntityBatching` real rodou com stubs que se comportam como o 1.21.1 (buffers nativos, malhas, draws). Foram 2.000 cenas iguais ao vanilla na ordem exata, mais 600 de estresse (mais de 64 tipos, multidões densas). Cada quad saiu desenhado uma vez e sem corrupção, e nenhuma malha ficou aberta. O layout da bancada deu 36 draws na ordem exata e 8 com a folga, para 520 pedidos.
 
 **Medido (13/12/2026, UHD 630, GL, 1920×1080, cena `ents` do `scenes.py`: 8 fileiras de 20 entidades, 120 plaquinhas).**

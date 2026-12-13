@@ -442,6 +442,44 @@ class OptimizationMixinTargetsTest {
     }
 
     @Test
+    void batchedDrawState() throws IOException {
+        ClassNode shader = load("net/minecraft/client/renderer/ShaderInstance");
+        MethodNode apply = method(shader, "apply", "()V");
+        // apply() sends every uniform (one loop) and each sampler's unit; clear() binds program 0.
+        assertEquals(1, invocations(apply, Opcodes.INVOKEVIRTUAL, "com/mojang/blaze3d/shaders/Uniform", "upload", "()V"));
+        assertEquals(1, invocations(apply, Opcodes.INVOKESTATIC, "com/mojang/blaze3d/shaders/Uniform", "uploadInteger", "(II)V"));
+        MethodNode clear = method(shader, "clear", "()V");
+        assertEquals(1, invocations(clear, Opcodes.INVOKESTATIC, "com/mojang/blaze3d/shaders/ProgramManager", "glUseProgram", "(I)V"));
+        field(shader, "samplerNames", "Ljava/util/List;", true);
+        // A held program is bound again only when another one was bound: apply() compares with lastProgramId.
+        assertTrue(fieldReads(apply, Opcodes.GETSTATIC, "net/minecraft/client/renderer/ShaderInstance", "lastProgramId") > 0);
+        ClassNode uniform = load("com/mojang/blaze3d/shaders/Uniform");
+        MethodNode upload = method(uniform, "upload", "()V");
+        field(uniform, "location", "I", false);
+        field(uniform, "count", "I", true);
+        field(uniform, "intValues", "Ljava/nio/IntBuffer;", true);
+        field(uniform, "floatValues", "Ljava/nio/FloatBuffer;", true);
+        // upload() sends whatever the buffers hold: the values compared are the values sent.
+        assertTrue(invocations(upload, Opcodes.INVOKESPECIAL, "com/mojang/blaze3d/shaders/Uniform", "uploadAsFloat", "()V")
+                + invocations(upload, Opcodes.INVOKEVIRTUAL, "com/mojang/blaze3d/shaders/Uniform", "uploadAsFloat", "()V") == 1);
+        ClassNode texture = load("net/minecraft/client/renderer/texture/AbstractTexture");
+        MethodNode setFilter = method(texture, "setFilter", "(ZZ)V");
+        method(texture, "bind", "()V");
+        // setFilter binds the texture and sets its two filters; a skipped call still binds.
+        assertEquals(2, invocations(setFilter, Opcodes.INVOKESTATIC, "com/mojang/blaze3d/platform/GlStateManager", "_texParameter", "(III)V"));
+        assertEquals(1, invocations(setFilter, Opcodes.INVOKEVIRTUAL, "net/minecraft/client/renderer/texture/AbstractTexture", "bind", "()V"));
+    }
+
+    private static long fieldReads(MethodNode method, int opcode, String owner, String name) {
+        long count = 0;
+        for (AbstractInsnNode instruction : method.instructions) {
+            if (instruction instanceof org.objectweb.asm.tree.FieldInsnNode access && access.getOpcode() == opcode
+                    && access.owner.equals(owner) && access.name.equals(name)) count++;
+        }
+        return count;
+    }
+
+    @Test
     void translucentSort() throws IOException {
         String meshData = "com/mojang/blaze3d/vertex/MeshData";
         String sortQuads = "(Lcom/mojang/blaze3d/vertex/ByteBufferBuilder;Lcom/mojang/blaze3d/vertex/VertexSorting;)"
