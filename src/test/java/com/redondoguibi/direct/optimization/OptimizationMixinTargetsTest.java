@@ -431,6 +431,12 @@ class OptimizationMixinTargetsTest {
         method(bytes, "<init>", "(I)V");
         method(bytes, "discard", "()V");
         method(bytes, "close", "()V");
+        // Name tags in vanilla order: who wrote which vertices (accessor), and copies of vertex ranges.
+        field(load("com/mojang/blaze3d/vertex/BufferBuilder"), "vertices", "I", false);
+        method(bytes, "reserve", "(I)J");
+        method(bytes, "build", "()Lcom/mojang/blaze3d/vertex/ByteBufferBuilder$Result;");
+        method(load("com/mojang/blaze3d/vertex/MeshData"), "<init>",
+                "(Lcom/mojang/blaze3d/vertex/ByteBufferBuilder$Result;Lcom/mojang/blaze3d/vertex/MeshData$DrawState;)V");
         method(load("com/mojang/blaze3d/vertex/MeshData"), "sortQuads",
                 "(Lcom/mojang/blaze3d/vertex/ByteBufferBuilder;Lcom/mojang/blaze3d/vertex/VertexSorting;)Lcom/mojang/blaze3d/vertex/MeshData$SortState;");
     }

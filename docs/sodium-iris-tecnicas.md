@@ -144,19 +144,19 @@ Dentro de cada classe vale a ordem do `BatchOrder`, uma reimplementação da ide
 Tipos com buffer fixo (folhas de blocos, glint, rachaduras) continuam com o vanilla, que já os adia. A janela fecha antes do `destroyProgress`. Se um desenho falhar, a opção se desliga até o fim da sessão.
 
 **Por que está desligada:**
-- Não houve medição no jogo.
+- O ganho foi medido (abaixo), mas as plaquinhas de nome saíam mais escuras; a correção de 13/12 ainda precisa de medição no jogo.
 - Mods que desenham por conta própria (Tesselator imediato) no meio do laço de entidades sem chamar `endBatch` antes podem mudar de ordem. É o mesmo risco do Iris e do ImmediatelyFast, que a desligam por padrão ou a declaram como incompatibilidade.
 
 Fica desligada quando Iris, Oculus ou ImmediatelyFast estão instalados.
 
-**Testes:** `BatchOrderTest`.
+**Testes:** `BatchOrderTest` e `SeeThroughOrderTest` (plaquinhas, abaixo).
 - Ordem de classes, camadas entre modelos, relações locais e ciclos.
 - 500 cenas sorteadas: todo tipo sai uma vez, as relações acíclicas são respeitadas e as classes ficam em ordem.
 - Regra de classificação.
 
 `OptimizationMixinTargetsTest` confere no bytecode os pontos de injeção, os campos lidos por reflexão e os shards vanilla.
 
-**Diagnóstico:** `-Ddirect.batchingDebug=true` registra a cada 20 s quantos draws saíram para quantos pedidos de buffer.
+**Diagnóstico:** `-Ddirect.batchingDebug=true` registra a cada 20 s quantos draws saíram para quantos pedidos de buffer e, com plaquinhas, em quantas janelas, com quantas camadas e quantos vértices foram copiados ou esvaziados.
 
 **Medido (08/12/2026, UHD 630, `84571b7`).** Cena com 80 mobs de 16 tipos, 80 armor stands com armadura encantada e nome visível, 240 molduras, 80 placas, 40 banners e block entities variados. A/B/B/A, FPS médio das janelas 2 e 3:
 
@@ -166,6 +166,30 @@ Fica desligada quando Iris, Oculus ou ImmediatelyFast estão instalados.
 | Só DX12 | 31,1 e 33,2 | 53,1 e 57,1 | +71% | 48,9/41,2 → 30,4/23,1 ms |
 
 ~36 draws para ~2.430 pedidos de buffer por janela, sem barreiras e sem erros. Na comparação de capturas, brilho de encantamento, placas, banners, molduras, baús, shulkers, slime e creeper carregado saem iguais. **Uma diferença:** o fundo semitransparente das plaquinhas de nome fica mais escuro (luminância 83 → 72 num nome). Esse fundo não testa nem grava profundidade; no vanilla, as entidades desenhadas depois na lista cobrem parte dele, e no lote ele vem depois de todos os opacos.
+
+#### Plaquinhas de nome na ordem do vanilla (13/12/2026)
+
+**Por que escurecia.** A parte "através das paredes" da plaquinha (letras fracas e fundo preto de 25%) não testa profundidade. O vanilla a desenha logo depois da própria entidade, e as entidades seguintes na lista pintam por cima dela onde ficam na frente. No lote ela vinha depois de todas, e escurecia também o que o vanilla desenha depois.
+
+**O que o Direct faz agora.** Quando a janela tem plaquinhas, ela é desenhada em camadas (`SeeThroughOrder`): entidades da camada 0, plaquinhas da camada 0, entidades da camada 1, e assim por diante.
+- Cada pedido de buffer anota qual entidade escreveu quais vértices. Cada entidade e cada plaquinha ganha um retângulo na tela, com cada vértice projetado pelas mesmas matrizes dos shaders e meio pixel de folga (linhas ganham a largura delas).
+- Só retângulos que se cruzam impõem ordem:
+  - uma entidade depois de uma plaquinha que a cobre vai para a camada seguinte;
+  - uma plaquinha depois de uma entidade que ela cobre fica na mesma camada ou depois;
+  - plaquinhas que se cruzam mantêm a ordem da lista, e uma que cobre o texto de outra abre uma subfase;
+  - translúcido continua depois do que cobre e veio antes, e decais continuam depois da própria entidade.
+- Cada item vai para a camada mais tardia possível. Vértices de um tipo que caem em camadas diferentes são copiados à parte: a maior camada fica no lugar, e lá os copiados viram triângulos vazios.
+- O que a entidade desenha depois do texto da plaquinha (sombra, corpo do carrinho) é uma unidade própria.
+
+**Folga para a própria cabeça** (`-Ddirect.batchingTagSlack`, padrão 0,5). Vista de cima, a plaquinha encosta no topo da cabeça da própria entidade por alguns pixels (1 a 4 px num modelo geométrico da cena de bancada). Na ordem exata isso encadeia "plaquinha, entidade de trás, plaquinha dela..." e cada fileira vira uma camada. Pela mesma estimativa, a cena de bancada teria umas 9 camadas e perto de 270 draws em vez de ~36. Com a folga, a plaquinha ignora a própria entidade quando a sobreposição é uma faixa de até metade da altura dela. Esses poucos pixels da cabeça deixam de escurecer (o vanilla escurece) e a cena volta a 2 camadas. Com a plaquinha no meio da entidade (câmera bem de cima), a ordem continua exata. `0` é exato em tudo.
+
+**Chaves:** `-Ddirect.batchingTagOrder=false` volta ao lote anterior (plaquinhas depois de tudo); `-Ddirect.batchingTagSlack=0` deixa a ordem exata.
+
+**Testes:**
+- `SeeThroughOrderTest`, pixel a pixel numa grade 24×24: 500 cenas sorteadas saem iguais ao vanilla na ordem exata (unidades embaralhadas dentro de cada camada), e a ordem antiga difere em mais da metade. Com a folga, só mudam pixels onde a plaquinha cobre a própria entidade. As fileiras da bancada dão 8 camadas na ordem exata e 2 com a folga. Também cobre subfases, decais e translúcidos.
+- Verificação local, fora do repositório: o `EntityBatching` real rodou com stubs que se comportam como o 1.21.1 (buffers nativos, malhas, draws). Foram 2.000 cenas iguais ao vanilla na ordem exata, mais 600 de estresse (mais de 64 tipos, multidões densas). Cada quad saiu desenhado uma vez e sem corrupção, e nenhuma malha ficou aberta. O layout da bancada deu 36 draws na ordem exata e 8 com a folga, para 520 pedidos.
+
+**Medição no jogo:** pendente.
 
 ### Ordem translúcida fixa (`sodium.translucent_sort`, ligada)
 

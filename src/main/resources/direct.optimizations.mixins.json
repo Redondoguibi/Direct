@@ -53,6 +53,7 @@
     "LevelRendererFogOcclusionMixin",
     "BufferSourceBatchingMixin",
     "LevelRendererBatchingMixin",
+    "BufferBuilderVerticesAccessor",
     "SectionCompilerTranslucentSortMixin",
     "RenderSectionTranslucentSortMixin",
     "CompiledSectionSortAccessor",
