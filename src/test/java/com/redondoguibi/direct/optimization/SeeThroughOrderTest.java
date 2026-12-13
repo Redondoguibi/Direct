@@ -379,7 +379,18 @@ class SeeThroughOrderTest {
             order.solve();
             if (ownSlack == 0f) {
                 assertEquals(rows, order.levels(), "exact: every row a level of its own");
+                // The chain behind it: body, its own tag, the body behind, its tag... down the rows.
+                int[] chain = new int[64];
+                int length = order.chain(chain);
+                assertEquals(2 * rows - 1, length);
+                for (int k = 1; k < length; k++) {
+                    boolean unit = order.kind(chain[k]) == SeeThroughOrder.UNIT;
+                    assertEquals(k % 2 == 0, unit, "kinds alternate");
+                    assertEquals(unit ? SeeThroughOrder.RULE_TAG_OVER_UNIT : SeeThroughOrder.RULE_UNIT_UNDER_TAG, order.causeRule(chain[k]));
+                }
+                assertEquals(rows - 1, order.earliest(chain[length - 1]));
             } else {
+                assertTrue(order.relaxedOwn() > 0);
                 assertEquals(2, order.levels());
                 assertEquals(1, order.subPhases(0));
             }

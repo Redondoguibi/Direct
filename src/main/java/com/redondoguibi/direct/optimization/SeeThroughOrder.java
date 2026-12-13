@@ -43,6 +43,13 @@ public final class SeeThroughOrder {
     public static final int POST_TRANSLUCENT = 8, POST_DECAL = 16;
     /** Slot kinds: units of a level, see-through parts of a sub-phase, after-parts of a sub-phase. */
     public static final int SLOT_UNITS = 0, SLOT_SEE_THROUGH = 1, SLOT_AFTER = 2;
+    /**
+     * Why an edge exists (diagnostics): a tag covers a later unit; a unit lies under a later tag's see-through part or
+     * text; two tags overlap; translucent geometry over earlier geometry; decals after their entity; outside units.
+     */
+    public static final int RULE_TAG_OVER_UNIT = 1, RULE_UNIT_UNDER_TAG = 2, RULE_UNIT_UNDER_TEXT = 3, RULE_TAGS = 4,
+            RULE_TRANSLUCENT = 5, RULE_DECAL = 6, RULE_OUTSIDE = 7;
+    private static final int RULES = 8;
 
     private static final int CELLS = 16;
     private static final float EMPTY = Float.POSITIVE_INFINITY;
@@ -55,8 +62,12 @@ public final class SeeThroughOrder {
     private float[] after = new float[256];
     private int[] earliest = new int[64], level = new int[64], subPhase = new int[64], seen = new int[64];
 
-    private int[] edgeFrom = new int[256], edgeTo = new int[256], edgeWeight = new int[256];
+    private int[] edgeFrom = new int[256], edgeTo = new int[256], edgeWeight = new int[256], edgeRule = new int[256];
     private int edges;
+    /** The edge that set each item's earliest level (-1: none), edges per rule, own overlaps the slack ignored. */
+    private int[] cause = new int[64];
+    private final int[] ruleCount = new int[RULES];
+    private int relaxedOwn, rule;
     private final int[][] cellItems = new int[CELLS * CELLS][];
     private final int[] cellCount = new int[CELLS * CELLS];
 
@@ -110,6 +121,7 @@ public final class SeeThroughOrder {
         rect = Arrays.copyOf(rect, size * 4);
         after = Arrays.copyOf(after, size * 4);
         earliest = Arrays.copyOf(earliest, size);
+        cause = Arrays.copyOf(cause, size);
         level = Arrays.copyOf(level, size);
         subPhase = Arrays.copyOf(subPhase, size);
         seen = Arrays.copyOf(seen, size);
@@ -147,22 +159,25 @@ public final class SeeThroughOrder {
     /** Computes levels, phases and sub-phases for every item added since {@link #reset()}. */
     public void solve() {
         edges = 0;
+        relaxedOwn = 0;
+        Arrays.fill(ruleCount, 0);
         for (int i = 0; i < cellCount.length; i++) cellCount[i] = 0;
         Arrays.fill(seen, 0, count, -1);
         int lastOutside = -1, currentGroup = Integer.MIN_VALUE, groupStart = 0, maxLevel = 0;
         for (int j = 0; j < count; j++) {
             earliest[j] = 0;
+            cause[j] = -1;
             if (group[j] != currentGroup) {
                 currentGroup = group[j];
                 groupStart = j;
             }
             if (kind[j] == UNIT && (flags[j] & OUTSIDE) != 0) {
-                if (lastOutside >= 0) edge(lastOutside, j, 0);
+                if (lastOutside >= 0) edge(lastOutside, j, 0, RULE_OUTSIDE);
                 lastOutside = j;
             }
             if ((flags[j] & (kind[j] == UNIT ? UNIT_DECAL : POST_DECAL)) != 0) {
                 // Decals sit on their own entity's geometry: keep them after every unit of the entity drawn before.
-                for (int i = groupStart; i < j; i++) if (kind[i] == UNIT) edge(i, j, 0);
+                for (int i = groupStart; i < j; i++) if (kind[i] == UNIT) edge(i, j, 0, RULE_DECAL);
             }
             int cx0, cx1, cy0, cy1;
             {
@@ -188,7 +203,7 @@ public final class SeeThroughOrder {
                         if (seen[i] == j) continue;
                         seen[i] = j;
                         int weight = relation(i, j);
-                        if (weight >= 0) edge(i, j, weight);
+                        if (weight >= 0) edge(i, j, weight, rule);
                     }
                 }
             }
@@ -219,31 +234,49 @@ public final class SeeThroughOrder {
         return c < 0 ? 0 : Math.min(c, CELLS - 1);
     }
 
-    private void edge(int from, int to, int weight) {
+    private void edge(int from, int to, int weight, int why) {
         if (edges == edgeFrom.length) {
             int size = edges * 2;
             edgeFrom = Arrays.copyOf(edgeFrom, size);
             edgeTo = Arrays.copyOf(edgeTo, size);
             edgeWeight = Arrays.copyOf(edgeWeight, size);
+            edgeRule = Arrays.copyOf(edgeRule, size);
         }
+        if (earliest[from] + weight > earliest[to] || cause[to] < 0) {
+            earliest[to] = Math.max(earliest[to], earliest[from] + weight);
+            cause[to] = edges;
+        }
+        ruleCount[why]++;
         edgeFrom[edges] = from;
         edgeTo[edges] = to;
+        edgeRule[edges] = why;
         edgeWeight[edges++] = weight;
-        earliest[to] = Math.max(earliest[to], earliest[from] + weight);
     }
 
     /** Constraint between an earlier item {@code i} and a later item {@code j}: minimum level gap, or -1 for none. */
     private int relation(int i, int j) {
         if (kind[i] == TAG) {
-            if (kind[j] == UNIT) return overlap(rect, i, rect, j) ? 1 : -1;
+            if (kind[j] == UNIT) {
+                rule = RULE_TAG_OVER_UNIT;
+                return overlap(rect, i, rect, j) ? 1 : -1;
+            }
+            rule = RULE_TAGS;
             return overlap(rect, j, rect, i) || overlap(rect, j, after, i) || overlap(after, j, rect, i) ? 0 : -1;
         }
         if (kind[j] == TAG) {
             boolean own = group[i] == group[j];
-            if (overlap(rect, i, rect, j) && !(own && thin(rect, i, rect, j))) return 0;
+            if (overlap(rect, i, rect, j)) {
+                if (!(own && thin(rect, i, rect, j))) {
+                    rule = RULE_UNIT_UNDER_TAG;
+                    return 0;
+                }
+                relaxedOwn++;
+            }
+            rule = RULE_UNIT_UNDER_TEXT;
             return (flags[i] & UNIT_SOLID) != 0 && (flags[j] & POST_TRANSLUCENT) != 0 && overlap(rect, i, after, j)
                     && !(own && thin(rect, i, after, j)) ? 0 : -1;
         }
+        rule = RULE_TRANSLUCENT;
         return (flags[j] & UNIT_TRANSLUCENT) != 0 && overlap(rect, i, rect, j) ? 0 : -1;
     }
 
@@ -291,6 +324,46 @@ public final class SeeThroughOrder {
     }
 
     public int levels() { return levels; }
+
+    /**
+     * Diagnostics: fills {@code out} with a longest chain of constraints, first item first, and returns its length (at
+     * most {@code out.length}; the start of a longer chain is cut).
+     */
+    public int chain(int[] out) {
+        int last = -1;
+        for (int i = 0; i < count; i++) if (last < 0 || earliest[i] > earliest[last]) last = i;
+        int length = 0;
+        for (int item = last; item >= 0 && length < out.length; item = cause[item] < 0 ? -1 : edgeFrom[cause[item]]) {
+            out[length++] = item;
+        }
+        for (int a = 0, b = length - 1; a < b; a++, b--) {
+            int swap = out[a];
+            out[a] = out[b];
+            out[b] = swap;
+        }
+        return length;
+    }
+
+    /** Diagnostics: the rule of the edge that set an item's earliest level, 0 if none. */
+    public int causeRule(int item) { return cause[item] < 0 ? 0 : edgeRule[cause[item]]; }
+
+    /** Diagnostics: an item's earliest level (the level a chain of constraints forces at least). */
+    public int earliest(int item) { return earliest[item]; }
+
+    public int group(int item) { return group[item]; }
+
+    /** Diagnostics: edges added by a rule in the last {@link #solve()}. */
+    public int ruleCount(int why) { return ruleCount[why]; }
+
+    /** Diagnostics: own-entity overlaps the slack let a tag ignore in the last {@link #solve()}. */
+    public int relaxedOwn() { return relaxedOwn; }
+
+    /** Diagnostics: a rectangle of an item ({@code after}: the tag's after-part), or null when it has none. */
+    public float[] rect(int item, boolean afterPart) {
+        float[] from = afterPart ? after : rect;
+        int at = item * 4;
+        return from[at] == EMPTY ? null : Arrays.copyOfRange(from, at, at + 4);
+    }
 
     public int level(int item) { return level[item]; }
 

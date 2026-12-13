@@ -75,6 +75,8 @@ public final class EntityBatching {
     private static final Reference2IntOpenHashMap<RenderType> classes = new Reference2IntOpenHashMap<>();
     private static long windowDraws, windowUses, windows, barriers, lastReport = System.nanoTime();
     private static long layeredWindows, layers, copiedVertices, emptiedVertices;
+    /** Diagnostics: CPU time of layered windows per step (meshes and rectangles, layers, split, draws). */
+    private static long nanosRects, nanosSolve, nanosSplit, nanosDraw;
 
     // Who wrote which vertices: one record per request (merged while the same entity keeps writing the same type).
     private static final SeeThroughOrder tags = new SeeThroughOrder();
@@ -91,6 +93,12 @@ public final class EntityBatching {
 
     /** Screen rectangles (normalized device coordinates: minX, minY, maxX, maxY) of each item and its after-part. */
     private static float[] box = new float[64 * 4], afterBox = new float[64 * 4];
+    /** Layered windows: each record's slot, records grouped per batch and see-through records grouped per slot. */
+    private static int[] recordSlot = new int[256], byBatch = new int[256], bySlot = new int[256];
+    private static int[] batchStart = new int[MAX_PENDING_TYPES + 2], slotStart = new int[64];
+    /** Diagnostics: the window with the most layers since the last report, described. */
+    private static int worstLevels;
+    private static String worstChain;
 
     static {
         tags.setOwnSlack(TAG_SLACK);
@@ -119,6 +127,9 @@ public final class EntityBatching {
         /** Layered windows: the mesh each slot draws (the in-place one or a copy) and the copies' buffers. */
         MeshData[] slotMesh;
         ByteBufferBuilder[] slotBytes;
+        /** Layered windows: position among the pending batches, and the address of the built vertices. */
+        int index;
+        long base;
 
         Batch(RenderType type, int drawClass, ByteBufferBuilder bytes) {
             this.type = type;
@@ -367,6 +378,7 @@ public final class EntityBatching {
 
     private static void drawLayered(List<RenderType> sequence) {
         layeredWindows++;
+        long started = DEBUG ? System.nanoTime() : 0L;
         // 1. Meshes, with any vertices written outside a request given to the last request of their buffer.
         for (Batch batch : pending.values()) {
             int total = vertices(batch.builder);
@@ -375,6 +387,11 @@ public final class EntityBatching {
                 batch.recorded = total;
             }
             batch.mesh = batch.builder.build();
+        }
+        int batches = 0;
+        for (Batch batch : pending.values()) {
+            batch.index = batches++;
+            batch.base = batch.mesh == null ? 0L : MemoryUtil.memAddress(batch.mesh.vertexBuffer());
         }
         // 2. Screen rectangle of each unit, tag and after-part: every vertex projected as the vertex shaders do.
         int items = tags.size();
@@ -409,10 +426,18 @@ public final class EntityBatching {
             }
         }
         // 3. Layers.
+        long solving = DEBUG ? System.nanoTime() : 0L;
+        if (DEBUG) nanosRects += solving - started;
         tags.solve();
         int slots = tags.slots();
         layers += tags.levels();
-        int[] recordSlot = new int[records];
+        if (DEBUG && tags.levels() > worstLevels) {
+            worstLevels = tags.levels();
+            worstChain = describeChain(width, height);
+        }
+        long splitting = DEBUG ? System.nanoTime() : 0L;
+        if (DEBUG) nanosSolve += splitting - solving;
+        if (recordSlot.length < records) recordSlot = new int[recordBatch.length];
         for (int r = 0; r < records; r++) {
             int item = recordItem[r];
             recordSlot[r] = item < 0 ? slots - 1 : switch (recordRole[r]) {
@@ -421,15 +446,27 @@ public final class EntityBatching {
                 default -> tags.unitSlot(item);
             };
         }
-        // 4. Split each buffer into the slots its vertices belong to.
+        // 4. Split each buffer into the slots its vertices belong to (records grouped per batch, in buffer order).
+        if (batchStart.length < batches + 2) batchStart = new int[batches + 2];
+        Arrays.fill(batchStart, 0, batches + 2, 0);
+        for (int r = 0; r < records; r++) batchStart[recordBatch[r].index + 2]++;
+        for (int b = 0; b < batches; b++) batchStart[b + 2] += batchStart[b + 1];
+        if (byBatch.length < records) byBatch = new int[recordBatch.length];
+        for (int r = 0; r < records; r++) byBatch[batchStart[recordBatch[r].index + 1]++] = r;
+        // batchStart[b] .. batchStart[b + 1] now holds batch b's records.
         for (Batch batch : pending.values()) {
             if (batch.mesh == null || batch.drawClass == SEE_THROUGH) continue;
-            split(batch, recordSlot, slots);
+            split(batch, batchStart[batch.index], batchStart[batch.index + 1], slots);
         }
         List<List<Chunk>> chunks = new ArrayList<>(slots);
         for (int s = 0; s < slots; s++) chunks.add(null);
+        long drawing = 0L;
         try {
-            chunkSeeThrough(recordSlot, chunks);
+            chunkSeeThrough(slots, chunks);
+            if (DEBUG) {
+                drawing = System.nanoTime();
+                nanosSplit += drawing - splitting;
+            }
             // 5. Draw slot by slot.
             for (int slot = 0; slot < slots; slot++) {
                 if (tags.slotKind(slot) == SeeThroughOrder.SLOT_SEE_THROUGH) {
@@ -455,6 +492,7 @@ public final class EntityBatching {
                     windowDraws++;
                 }
             }
+            if (DEBUG) nanosDraw += System.nanoTime() - drawing;
         } finally {
             for (List<Chunk> list : chunks) {
                 if (list == null) continue;
@@ -479,8 +517,11 @@ public final class EntityBatching {
         }
     }
 
-    /** Puts a buffer's vertices in the slots they belong to: the largest slot keeps the mesh, the others get copies. */
-    private static void split(Batch batch, int[] recordSlot, int slots) {
+    /**
+     * Puts a buffer's vertices in the slots they belong to: the largest slot keeps the mesh, the others get copies.
+     * {@code byBatch[from..to)} are the buffer's records, in buffer order.
+     */
+    private static void split(Batch batch, int from, int to, int slots) {
         batch.slotMesh = new MeshData[slots];
         batch.slotBytes = new ByteBufferBuilder[slots];
         int[] perSlot = new int[slots];
@@ -491,8 +532,8 @@ public final class EntityBatching {
         // Splitting leaves the copied primitives in place with zero area: only for quads and triangles with a position.
         boolean aligned = primitive > 0 && position >= 0;
         int latest = 0;
-        for (int r = 0; r < records; r++) {
-            if (recordBatch[r] != batch) continue;
+        for (int k = from; k < to; k++) {
+            int r = byBatch[k];
             perSlot[recordSlot[r]] += recordEnd[r] - recordStart[r];
             latest = Math.max(latest, recordSlot[r]);
             if (primitive > 0 && (recordStart[r] % primitive != 0 || recordEnd[r] % primitive != 0)) aligned = false;
@@ -509,24 +550,28 @@ public final class EntityBatching {
             batch.mesh = null;
             return;
         }
-        long base = MemoryUtil.memAddress(batch.mesh.vertexBuffer());
+        long[] write = new long[slots];
         for (int s = 0; s < slots; s++) {
             if (s == keep || perSlot[s] == 0) continue;
             ByteBufferBuilder bytes = pool.isEmpty() ? new ByteBufferBuilder(INITIAL_BUFFER_BYTES) : pool.pop();
             batch.slotBytes[s] = bytes;
-            long to = bytes.reserve(perSlot[s] * stride);
-            for (int r = 0; r < records; r++) {
-                if (recordBatch[r] != batch || recordSlot[r] != s) continue;
-                int count = recordEnd[r] - recordStart[r];
-                long from = base + (long) recordStart[r] * stride;
-                MemoryUtil.memCopy(from, to, (long) count * stride);
-                to += (long) count * stride;
-                // The kept mesh still holds these vertices: collapse each primitive onto its first corner.
-                collapse(from + position, count, primitive, stride);
-                emptiedVertices += count;
-            }
+            write[s] = bytes.reserve(perSlot[s] * stride);
+        }
+        for (int k = from; k < to; k++) {
+            int r = byBatch[k], s = recordSlot[r];
+            if (s == keep) continue;
+            int count = recordEnd[r] - recordStart[r];
+            long source = batch.base + (long) recordStart[r] * stride;
+            MemoryUtil.memCopy(source, write[s], (long) count * stride);
+            write[s] += (long) count * stride;
+            // The kept mesh still holds these vertices: collapse each primitive onto its first corner.
+            collapse(source + position, count, primitive, stride);
+            emptiedVertices += count;
+        }
+        for (int s = 0; s < slots; s++) {
+            if (batch.slotBytes[s] == null) continue;
             copiedVertices += perSlot[s];
-            ByteBufferBuilder.Result result = bytes.build();
+            ByteBufferBuilder.Result result = batch.slotBytes[s].build();
             if (result != null) batch.slotMesh[s] = mesh(result, format, mode, perSlot[s]);
         }
         batch.slotMesh[keep] = batch.mesh;
@@ -556,35 +601,37 @@ public final class EntityBatching {
      * See-through slots keep list order: consecutive requests of one type become one copy (one per tag for types
      * vanilla sorts on upload, since vanilla sorts each tag's quads alone).
      */
-    private static void chunkSeeThrough(int[] recordSlot, List<List<Chunk>> chunks) {
-        int[] taken = new int[16];
-        for (int slot = 0; slot < chunks.size(); slot++) {
-            if (tags.slotKind(slot) != SeeThroughOrder.SLOT_SEE_THROUGH) continue;
-            int r = 0;
-            while (r < records) {
-                if (recordRole[r] != ROLE_SEE_THROUGH || recordSlot[r] != slot || recordBatch[r].mesh == null) {
-                    r++;
-                    continue;
-                }
+    private static void chunkSeeThrough(int slots, List<List<Chunk>> chunks) {
+        // See-through records grouped per slot, in list order.
+        if (slotStart.length < slots + 2) slotStart = new int[slots + 2];
+        Arrays.fill(slotStart, 0, slots + 2, 0);
+        for (int r = 0; r < records; r++) {
+            if (recordRole[r] == ROLE_SEE_THROUGH && recordBatch[r].mesh != null) slotStart[recordSlot[r] + 2]++;
+        }
+        for (int s = 0; s < slots; s++) slotStart[s + 2] += slotStart[s + 1];
+        if (bySlot.length < records) bySlot = new int[recordBatch.length];
+        for (int r = 0; r < records; r++) {
+            if (recordRole[r] == ROLE_SEE_THROUGH && recordBatch[r].mesh != null) bySlot[slotStart[recordSlot[r] + 1]++] = r;
+        }
+        for (int slot = 0; slot < slots; slot++) {
+            int k = slotStart[slot], end = slotStart[slot + 1];
+            while (k < end) {
+                int first = k, r = bySlot[k];
                 Batch batch = recordBatch[r];
-                int item = recordItem[r], count = 0, vertices = 0, next = r;
-                // Take this record and the following ones of this slot while they use the same type.
-                for (; next < records; next++) {
-                    if (recordRole[next] != ROLE_SEE_THROUGH || recordSlot[next] != slot) continue;
+                int item = recordItem[r], vertices = 0;
+                // This record and the following ones of the slot while they use the same type.
+                for (; k < end; k++) {
+                    int next = bySlot[k];
                     if (recordBatch[next] != batch || (batch.type.sortOnUpload() && recordItem[next] != item)) break;
-                    if (count == taken.length) taken = Arrays.copyOf(taken, count * 2);
-                    taken[count++] = next;
                     vertices += recordEnd[next] - recordStart[next];
                 }
-                r = taken[count - 1] + 1;
                 VertexFormat format = batch.type.format();
                 int stride = format.getVertexSize();
-                long base = MemoryUtil.memAddress(batch.mesh.vertexBuffer());
                 ByteBufferBuilder bytes = pool.isEmpty() ? new ByteBufferBuilder(INITIAL_BUFFER_BYTES) : pool.pop();
                 long to = bytes.reserve(vertices * stride);
-                for (int k = 0; k < count; k++) {
-                    int c = taken[k], length = recordEnd[c] - recordStart[c];
-                    MemoryUtil.memCopy(base + (long) recordStart[c] * stride, to, (long) length * stride);
+                for (int c = first; c < k; c++) {
+                    int taken = bySlot[c], length = recordEnd[taken] - recordStart[taken];
+                    MemoryUtil.memCopy(batch.base + (long) recordStart[taken] * stride, to, (long) length * stride);
                     to += (long) length * stride;
                 }
                 ByteBufferBuilder.Result result = bytes.build();
@@ -625,7 +672,7 @@ public final class EntityBatching {
             return;
         }
         int stride = format.getVertexSize();
-        long address = MemoryUtil.memAddress(batch.mesh.vertexBuffer()) + (long) start * stride + position;
+        long address = batch.base + (long) start * stride + position;
         float m00 = clip.m00(), m01 = clip.m01(), m03 = clip.m03(), m10 = clip.m10(), m11 = clip.m11(), m13 = clip.m13();
         float m20 = clip.m20(), m21 = clip.m21(), m23 = clip.m23(), m30 = clip.m30(), m31 = clip.m31(), m33 = clip.m33();
         float minX = Float.POSITIVE_INFINITY, minY = Float.POSITIVE_INFINITY, maxX = Float.NEGATIVE_INFINITY, maxY = Float.NEGATIVE_INFINITY;
@@ -662,7 +709,96 @@ public final class EntityBatching {
         Direct.LOGGER.info("Direct batched entities: {} draws for {} batched buffer requests in {} windows ({} barriers) in 20 s;"
                         + " name tags kept in vanilla order in {} windows ({} layers, {} vertices copied apart, {} emptied in place)",
                 windowDraws, windowUses, windows, barriers, layeredWindows, layers, copiedVertices, emptiedVertices);
+        if (layeredWindows > 0) {
+            double per = 1e-6 / layeredWindows;
+            Direct.LOGGER.info(String.format(java.util.Locale.ROOT, "Direct batched entities, CPU per layered window: meshes and"
+                            + " rectangles %.3f ms, layers %.3f ms, split %.3f ms, draws %.3f ms",
+                    nanosRects * per, nanosSolve * per, nanosSplit * per, nanosDraw * per));
+        }
+        if (worstChain != null) Direct.LOGGER.info("Direct batched entities, longest chain of layers: {}", worstChain);
         windowDraws = windowUses = windows = barriers = layeredWindows = layers = copiedVertices = emptiedVertices = 0;
+        nanosRects = nanosSolve = nanosSplit = nanosDraw = 0;
+        worstLevels = 0;
+        worstChain = null;
+    }
+
+    /**
+     * Diagnostics: the constraints that force the most layers, item by item (rule that links it, kind, entity, earliest
+     * layer, screen rectangle in pixels from the bottom left, textures), plus the edges per rule.
+     */
+    private static String describeChain(int width, int height) {
+        int[] chain = new int[96];
+        int length = tags.chain(chain);
+        StringBuilder out = new StringBuilder();
+        out.append(tags.levels()).append(" layers, ").append(tags.size()).append(" items, slack ").append(TAG_SLACK)
+                .append("; edges: tag over unit ").append(tags.ruleCount(SeeThroughOrder.RULE_TAG_OVER_UNIT))
+                .append(", unit under tag ").append(tags.ruleCount(SeeThroughOrder.RULE_UNIT_UNDER_TAG))
+                .append(", unit under text ").append(tags.ruleCount(SeeThroughOrder.RULE_UNIT_UNDER_TEXT))
+                .append(", tags ").append(tags.ruleCount(SeeThroughOrder.RULE_TAGS))
+                .append(", translucent ").append(tags.ruleCount(SeeThroughOrder.RULE_TRANSLUCENT))
+                .append(", decal ").append(tags.ruleCount(SeeThroughOrder.RULE_DECAL))
+                .append(", outside ").append(tags.ruleCount(SeeThroughOrder.RULE_OUTSIDE))
+                .append("; own overlaps ignored ").append(tags.relaxedOwn()).append(" |");
+        for (int k = 0; k < length; k++) {
+            int item = chain[k];
+            if (k > 0) out.append(" ->[").append(ruleName(tags.causeRule(item))).append(']');
+            boolean unit = tags.kind(item) == SeeThroughOrder.UNIT;
+            out.append(' ').append(unit ? "unit" : "tag").append(" e").append(tags.group(item)).append(" L").append(tags.earliest(item));
+            appendRect(out, tags.rect(item, false), width, height);
+            if (!unit) appendRect(out, tags.rect(item, true), width, height);
+            out.append(' ').append(textures(item, unit));
+        }
+        return out.toString();
+    }
+
+    private static String ruleName(int rule) {
+        return switch (rule) {
+            case SeeThroughOrder.RULE_TAG_OVER_UNIT -> "tag over unit";
+            case SeeThroughOrder.RULE_UNIT_UNDER_TAG -> "unit under tag";
+            case SeeThroughOrder.RULE_UNIT_UNDER_TEXT -> "unit under text";
+            case SeeThroughOrder.RULE_TAGS -> "tags";
+            case SeeThroughOrder.RULE_TRANSLUCENT -> "translucent";
+            case SeeThroughOrder.RULE_DECAL -> "decal";
+            case SeeThroughOrder.RULE_OUTSIDE -> "outside";
+            default -> "?";
+        };
+    }
+
+    private static void appendRect(StringBuilder out, float[] rect, int width, int height) {
+        if (rect == null) {
+            out.append(" (-)");
+            return;
+        }
+        out.append(String.format(java.util.Locale.ROOT, " (%.0f,%.0f)-(%.0f,%.0f)", (rect[0] + 1f) * 0.5f * width,
+                (rect[1] + 1f) * 0.5f * height, (rect[2] + 1f) * 0.5f * width, (rect[3] + 1f) * 0.5f * height));
+    }
+
+    /** The textures an item's records use (a tag: its entity's first unit's), for telling entities apart in a log. */
+    private static String textures(int item, boolean unit) {
+        int source = item;
+        if (!unit) {
+            source = -1;
+            for (int i = 0; i < tags.size() && source < 0; i++) {
+                if (tags.kind(i) == SeeThroughOrder.UNIT && tags.group(i) == tags.group(item)) source = i;
+            }
+            if (source < 0) return "[no entity]";
+        }
+        List<String> names = new ArrayList<>();
+        for (int r = 0; r < records && names.size() < 3; r++) {
+            if (recordItem[r] != source || recordRole[r] != ROLE_UNIT) continue;
+            String name = texture(recordBatch[r].type);
+            if (!names.contains(name)) names.add(name);
+        }
+        return names.toString();
+    }
+
+    private static String texture(RenderType type) {
+        String text = String.valueOf(type);
+        int at = text.indexOf("textures/");
+        if (at < 0) return text.length() > 40 ? text.substring(0, 40) : text;
+        int end = at + 9;
+        while (end < text.length() && "]),} ".indexOf(text.charAt(end)) < 0) end++;
+        return text.substring(at + 9, end);
     }
 
     // ---- Classification from the render type's composite state (read once per type) ----
