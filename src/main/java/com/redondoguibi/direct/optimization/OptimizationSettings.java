@@ -105,9 +105,7 @@ public final class OptimizationSettings {
                         + " the entities they cover (-Ddirect.batchingTagOrder=false draws them after every entity;"
                         + " -Ddirect.batchingTagSlack=0 also darkens the top of their own entity's head, pixel-exact). Between"
                         + " the batched draws the program and textures stay bound and repeated uniforms, sampler units and"
-                        + " texture filters are not sent again (-Ddirect.batchingKeepState=false sends them as vanilla). In"
-                        + " OpenGL the window's vertices go to the driver in one upload per vertex format instead of one per"
-                        + " draw (-Ddirect.batchingOneUpload=false uploads per draw).",
+                        + " texture filters are not sent again (-Ddirect.batchingKeepState=false sends them as vanilla).",
                 List.of("iris", "oculus", "immediatelyfast"), List.of(), false,
                 "BufferSourceBatchingMixin", "LevelRendererBatchingMixin", "BufferBuilderVerticesAccessor",
                 "ShaderInstanceBatchedStateMixin", "UniformBatchedStateMixin", "AbstractTextureBatchedStateMixin"),

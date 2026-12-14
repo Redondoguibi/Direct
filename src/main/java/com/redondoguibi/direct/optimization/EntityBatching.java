@@ -61,8 +61,8 @@ import net.minecraft.client.renderer.RenderType;
  *
  * <p>Between the draws of a window the program and textures stay bound and repeated uniforms, sampler units and
  * texture filters are not sent again ({@link BatchedDrawState}; {@code -Ddirect.batchingKeepState=false} sends them).
- * In OpenGL the vertices of the window's draws go to the driver in one upload per vertex format instead of one per draw
- * ({@link BatchedUploads}; {@code -Ddirect.batchingOneUpload=false} uploads per draw).
+ * {@code -Ddirect.batchingOneUpload=true} sends the vertices of the window's draws in one upload per vertex format
+ * instead of one per draw ({@link BatchedUploads}, OpenGL only; no FPS change measured, so off).
  */
 public final class EntityBatching {
     static final int OPAQUE = 0, DECAL = 1, TRANSLUCENT = 2, SEE_THROUGH = 3, NOT_BATCHED = -1;

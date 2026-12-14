@@ -20,7 +20,7 @@ import net.minecraft.client.renderer.ShaderInstance;
 
 /**
  * One vertex upload per batched window and vertex format, instead of one per draw (feature
- * {@code iris.batched_entities}, OpenGL only).
+ * {@code iris.batched_entities}, OpenGL only; off unless {@code -Ddirect.batchingOneUpload=true}).
  *
  * <p>Vanilla's {@code RenderType.draw} sends each draw's vertices with its own {@code glBufferData} into the format's
  * shared buffer, which the driver has to orphan and reallocate every time: measured on the UHD 630, about half the CPU
@@ -31,10 +31,13 @@ import net.minecraft.client.renderer.ShaderInstance;
  * {@code glDrawElementsBaseVertex} pointing at its own vertices. Same vertices, same indices, same state, same order:
  * only where the vertices come from changes. Draws with their own index buffer (sorted translucent types) and every
  * draw while the DX12 backend mirrors the frame (it follows vanilla's buffers) keep vanilla's path.
- * {@code -Ddirect.batchingOneUpload=false} uploads per draw again. Render thread only.
+ *
+ * <p>Measured on the UHD 630 (bench scene with 120 name tags, hybrid mode, where it applies): one upload per window
+ * instead of ~53, but no FPS change, so it stays off by default; in the default DX12-only mode it never applies.
+ * Render thread only.
  */
 final class BatchedUploads {
-    static final boolean ENABLED = !"false".equalsIgnoreCase(System.getProperty("direct.batchingOneUpload"));
+    static final boolean ENABLED = Boolean.getBoolean("direct.batchingOneUpload");
     /** Distinct (format, mode) pairs with a buffer of their own; any other pair keeps vanilla's path. */
     static final int MAX_GROUPS = 16;
 

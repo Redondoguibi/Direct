@@ -144,7 +144,7 @@ Dentro de cada classe vale a ordem do `BatchOrder`, uma reimplementação da ide
 Tipos com buffer fixo (folhas de blocos, glint, rachaduras) continuam com o vanilla, que já os adia. A janela fecha antes do `destroyProgress`. Se um desenho falhar, a opção se desliga até o fim da sessão.
 
 **Por que está desligada:**
-- O ganho foi medido (abaixo), mas as plaquinhas de nome saíam mais escuras. A correção de 13/12 deixa as plaquinhas iguais ao vanilla e foi medida no jogo; ligar por padrão ainda espera decisão.
+- O ganho foi medido (abaixo), mas as plaquinhas de nome saíam mais escuras. Com a correção de 13/12 as plaquinhas saem iguais ao vanilla, e a cena com 120 plaquinhas ficou 61% acima do vanilla (14/12); ligar por padrão ainda espera decisão.
 - Mods que desenham por conta própria (Tesselator imediato) no meio do laço de entidades sem chamar `endBatch` antes podem mudar de ordem. É o mesmo risco do Iris e do ImmediatelyFast, que a desligam por padrão ou a declaram como incompatibilidade.
 
 Fica desligada quando Iris, Oculus ou ImmediatelyFast estão instalados.
@@ -203,16 +203,18 @@ Os draws de uma janela do lote vêm um atrás do outro, sem nada no meio, e numa
 
 O GL guarda os uniforms por programa e os filtros por textura, e nada além desses draws roda até a janela acabar. Então o driver termina no mesmo estado do vanilla: só as chamadas repetidas somem. Qualquer envio fora do `apply` (o deslocamento de chunk, efeitos de pós-processamento, outros mods) apaga a memória do uniform, e cada janela começa mandando tudo de novo. Os três mixins só entram com o lote ligado.
 
-**Um envio de vértices por janela** (`-Ddirect.batchingOneUpload`, ligada, só no GL). Na medição de 13/12, cada draw em camadas custou ~30 µs de CPU na UHD 630, e metade do tempo nativo do lote foi no `glBufferData`: o `RenderType.draw` do vanilla manda os vértices de cada draw sozinhos para o buffer compartilhado do formato, e o driver precisa descartar e realocar esse buffer a cada vez. Agora os draws da janela entram numa fila, na ordem de sempre:
+**Um envio de vértices por janela** (`-Ddirect.batchingOneUpload=true`, desligada, só no GL). Na medição de 13/12, cada draw em camadas custou ~30 µs de CPU na UHD 630, e metade do tempo nativo do lote foi no `glBufferData`: o `RenderType.draw` do vanilla manda os vértices de cada draw sozinhos para o buffer compartilhado do formato, e o driver precisa descartar e realocar esse buffer a cada vez. Agora os draws da janela entram numa fila, na ordem de sempre:
 - os vértices de cada draw com índices sequenciais são copiados um atrás do outro num buffer por formato e modo, que vai ao driver uma vez só;
 - cada draw então roda os passos do vanilla (`setupRenderState`, `setDefaultUniforms`, `apply`, draw, `clear`, `clearRenderState`), com `glDrawElementsBaseVertex` apontando para os próprios vértices;
 - o rastreio de texturas animadas (`sodium.animate_visible_textures`) vê cada malha como veria no `BufferUploader.upload`, com as texturas do tipo já ligadas.
 
 Mesmos vértices, mesmos índices, mesmo estado e mesma ordem; só muda de onde os vértices vêm. Draws com índices próprios (translúcidos ordenados) continuam no caminho do vanilla, e com o DX12 espelhando o quadro tudo continua no vanilla.
 
-**Chaves:** `-Ddirect.batchingTagOrder=false` volta ao lote anterior (plaquinhas depois de tudo); `-Ddirect.batchingTagSlack=0` deixa a ordem exata; `-Ddirect.batchingTagQuads=true` liga a sobreposição pelos triângulos; `-Ddirect.batchingKeepState=false` volta às chamadas GL do vanilla em cada draw do lote; `-Ddirect.batchingOneUpload=false` volta a um envio de vértices por draw.
+Medido em 14/12 (abaixo): no modo híbrido, onde ele se aplica, a janela passou a fazer 1 envio no lugar de ~53, mas o FPS não mudou (52,5/50,9 ligado contra 52,8/53,0 desligado). No modo padrão do Direct (só DX12, com o OpenGL desenhando quando não há shader pack nem efeito DX12), o `Dx12Shadow` está ligado e o envio único nunca se aplica. Por isso ficou desligado.
 
-**Diagnóstico** (`-Ddirect.batchingDebug=true`, a cada 20 s): tempo de CPU por janela em camadas, por etapa (malhas e retângulos, camadas, divisão, desenhos), e a janela com mais camadas descrita passo a passo. Para cada passo da cadeia mais longa, o log mostra a regra que o liga, a entidade, a camada, o retângulo em pixels e as texturas. Uma linha conta os uniforms, unidades, `clear` e filtros que não foram repetidos, e outra quantos envios de vértices substituíram quantos.
+**Chaves:** `-Ddirect.batchingTagOrder=false` volta ao lote anterior (plaquinhas depois de tudo); `-Ddirect.batchingTagSlack=0` deixa a ordem exata; `-Ddirect.batchingTagQuads=true` liga a sobreposição pelos triângulos; `-Ddirect.batchingKeepState=false` volta às chamadas GL do vanilla em cada draw do lote; `-Ddirect.batchingOneUpload=true` liga o envio único de vértices.
+
+**Diagnóstico** (`-Ddirect.batchingDebug=true`, a cada 20 s): tempo de CPU por janela em camadas, por etapa (malhas e retângulos, camadas, divisão, desenhos), e a janela com mais camadas descrita passo a passo. Para cada passo da cadeia mais longa, o log mostra a regra que o liga, a entidade, a camada, o retângulo em pixels e as texturas. Uma linha conta os uniforms, unidades, `clear` e filtros que não foram repetidos, e, com o envio único ligado, outra conta quantos envios de vértices substituíram quantos.
 
 **Testes:**
 - `SeeThroughOrderTest`, pixel a pixel numa grade 24×24: 500 cenas sorteadas saem iguais ao vanilla na ordem exata (unidades embaralhadas dentro de cada camada), e a ordem antiga difere em mais da metade. Com a folga, só mudam pixels onde a plaquinha cobre a própria entidade. As fileiras da bancada dão 8 camadas na ordem exata e 2 com a folga. Também cobre subfases, decais e translúcidos.
@@ -248,7 +250,24 @@ Mesmos vértices, mesmos índices, mesmo estado e mesma ordem; só muda de onde 
 
 - Cerca de uma janela em camadas por quadro. Os draws custam ~30 µs cada (3,93 ms / 125), e são o maior pedaço.
 - JFR (C): o `flush` do lote é 24% das amostras Java da thread de render. Dentro dele, os testes de triângulo (`growUnit` 42%, `quadTouches` 32%, `overlapBand` 9%) dominam. Nas amostras nativas, `glBufferData` é 50%, `glDrawElements` 12,5% e `glGetUniformLocation` 12,5%.
-- Daí as três mudanças seguintes: triângulos fora do padrão, estado GL mantido entre draws (`d6c4110`) e um envio de vértices por janela. A medição delas no jogo está pendente.
+- Daí as três mudanças seguintes: triângulos fora do padrão, estado GL mantido entre draws (`d6c4110`) e um envio de vértices por janela (`b40ac5d`).
+
+**Terceira medição (14/12/2026, `cb9f99d`, mesma cena, modo padrão, ordem N U K B V V B K U N).** O PC estava mais carregado (Roblox Studio a 26–45% de um núcleo e o Epic Games Launcher abertos), e o vanilla caiu de ~36 para ~31; o segundo B e o segundo K pegaram carga de fundo.
+
+| | FPS | p99 (ms) | Draws da janela em camadas (ms de CPU) | Plaquinhas (luminância) |
+| --- | --- | --- | --- | --- |
+| N, padrão novo | 50,1 / 50,8 | 32,6 / 28,5 | 3,26 | 97,2 / 97,1 |
+| U, `batchingOneUpload=false` | 49,0 / 50,3 | 29,5 / 29,3 | 3,19 | 98,1 / 97,1 |
+| K, `batchingKeepState=false` | 47,5 / 44,4 | 30,6 / 32,4 | 4,03 | |
+| B, lote antigo (`batchingTagOrder=false`) | 55,5 / 46,1 | 29,8 / 34,8 | | 79,6 / 76,1 |
+| V, sem lote (vanilla) | 31,0 / 31,7 | 52,4 / 48,5 | | 97,5 / 96,1 |
+
+- O lote com as plaquinhas certas ficou 61% acima do vanilla (50,5 contra 31,4). O lote antigo, já com o estado mantido, fez 55,5 na rodada sem carga de fundo, com as plaquinhas escuras.
+- Estado GL mantido: o passo dos draws cai de 4,03 para 3,26 ms por janela em camadas, e o FPS sobe de 47,5 para 50,1 no par sem carga. Em 20 s, 1,42 milhão de envios de uniform pulados (85 mil enviados), 423 mil unidades de sampler, 252 mil `clear` adiados e 185 mil filtros. Fica ligado.
+- Envio único: veja acima, sem ganho; ficou desligado.
+- Imagem: N contra V difere em 970/536 pixels dentro das plaquinhas, e duas capturas do próprio V diferem em 746/394. N contra U fica no nível de duas capturas do mesmo caso, com as diferenças só no que se anima (redemoinho do creeper carregado, brilho de encantamento, partículas). Nenhum erro do lote no log.
+- Em todos os casos: 125 draws e 8 camadas por janela com plaquinhas, 0 barreiras. CPU por janela em camadas no N: retângulos 0,69 ms, camadas 0,10, divisão 0,18, draws 3,26.
+- JFR do N: o `flush` do lote é 11% das amostras Java da thread de render. Dentro dele, o laço que projeta cada vértice para os retângulos (`growUnit`) é 51% e a ordenação de quads translúcidos (`MeshData.sortQuads`) 25%; essa ordenação fica mais barata com o radix sort do PR #4. Nas amostras nativas (74), `glBufferData` 46%, `glDrawElements` 30%, `glUseProgram` 9% e `glGetUniformLocation` 6,5% (este último some com o cache de locais do PR #4).
 
 ### Ordem translúcida fixa (`sodium.translucent_sort`, ligada)
 
