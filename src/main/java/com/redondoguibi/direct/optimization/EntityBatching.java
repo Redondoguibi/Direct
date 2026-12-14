@@ -53,14 +53,16 @@ import net.minecraft.client.renderer.RenderType;
  * apart (the largest layer stays in place, the copied vertices become empty triangles there). What an entity draws
  * after its tag's text (its shadow, a minecart's body) is a unit of its own. A tag may ignore its own entity when they
  * overlap by a thin band ({@code -Ddirect.batchingTagSlack}, a fraction of the tag's height, 0.5 by default; 0 is
- * exact): otherwise rows of named mobs seen from above chain every row into a layer of its own. An entity only counts
- * as under a tag where a triangle of one of its quads reaches the tag's rectangle, not anywhere in its own rectangle (a
- * leg leaning in perspective near the edge of the screen spans a wide rectangle); {@code -Ddirect.batchingTagQuads=false}
- * goes back to whole rectangles. {@code -Ddirect.batchingTagOrder=false} goes back to drawing the tags after every
- * entity.
+ * exact): otherwise rows of named mobs seen from above chain every row into a layer of its own. An entity counts as
+ * under a tag anywhere in its screen rectangle; {@code -Ddirect.batchingTagQuads=true} narrows that to where a triangle
+ * of one of its quads reaches the tag's rectangle (a leg leaning in perspective near the edge of the screen spans a wide
+ * rectangle). That cut the bench scene from 8 to 5 layers but cost more CPU than the draws it saved (measured slower on
+ * the UHD 630), so it is off. {@code -Ddirect.batchingTagOrder=false} goes back to drawing the tags after every entity.
  *
  * <p>Between the draws of a window the program and textures stay bound and repeated uniforms, sampler units and
  * texture filters are not sent again ({@link BatchedDrawState}; {@code -Ddirect.batchingKeepState=false} sends them).
+ * In OpenGL the vertices of the window's draws go to the driver in one upload per vertex format instead of one per draw
+ * ({@link BatchedUploads}; {@code -Ddirect.batchingOneUpload=false} uploads per draw).
  */
 public final class EntityBatching {
     static final int OPAQUE = 0, DECAL = 1, TRANSLUCENT = 2, SEE_THROUGH = 3, NOT_BATCHED = -1;
@@ -70,7 +72,7 @@ public final class EntityBatching {
     private static final boolean DEBUG = Boolean.getBoolean("direct.batchingDebug");
     private static final boolean TAG_ORDER = !"false".equalsIgnoreCase(System.getProperty("direct.batchingTagOrder"));
     private static final float TAG_SLACK = slack(System.getProperty("direct.batchingTagSlack"));
-    private static final boolean TAG_QUADS = !"false".equalsIgnoreCase(System.getProperty("direct.batchingTagQuads"));
+    private static final boolean TAG_QUADS = Boolean.getBoolean("direct.batchingTagQuads");
     private static final int ROLE_UNIT = 0, ROLE_SEE_THROUGH = 1, ROLE_AFTER = 2;
     private static final int PHASE_NONE = 0, PHASE_START = 1, PHASE_UNIT = 2, PHASE_TAG = 3, PHASE_AFTER = 4;
 
@@ -388,18 +390,29 @@ public final class EntityBatching {
 
     private static void drawPlain(List<RenderType> sequence) {
         BatchedDrawState.begin();
-        for (RenderType type : sequence) {
-            Batch batch = pending.remove(type);
-            if (batch == null) continue;
-            MeshData mesh = batch.builder.build();
-            if (mesh != null) {
-                if (type.sortOnUpload()) mesh.sortQuads(batch.bytes, RenderSystem.getVertexSorting());
-                type.draw(mesh);
-                windowDraws++;
+        try {
+            for (RenderType type : sequence) {
+                Batch batch = pending.remove(type);
+                if (batch == null) continue;
+                drawn.add(batch.bytes);
+                MeshData mesh = batch.builder.build();
+                if (mesh != null) {
+                    if (type.sortOnUpload()) mesh.sortQuads(batch.bytes, RenderSystem.getVertexSorting());
+                    BatchedUploads.add(type, mesh);
+                    windowDraws++;
+                }
             }
-            release(batch.bytes);
+            BatchedUploads.drawQueued();
+        } finally {
+            // The queued meshes live in these buffers: they go back to the pool only once drawn (or dropped).
+            BatchedUploads.discard();
+            for (ByteBufferBuilder bytes : drawn) release(bytes);
+            drawn.clear();
         }
     }
+
+    /** Plain windows: the buffers of the batches already taken out of {@code pending}. */
+    private static final List<ByteBufferBuilder> drawn = new ArrayList<>();
 
     private static void drawLayered(List<RenderType> sequence) {
         layeredWindows++;
@@ -519,7 +532,7 @@ public final class EntityBatching {
                     for (Chunk chunk : list) {
                         RenderType type = chunk.batch().type;
                         if (type.sortOnUpload()) chunk.mesh().sortQuads(chunk.bytes(), RenderSystem.getVertexSorting());
-                        type.draw(chunk.mesh());
+                        BatchedUploads.add(type, chunk.mesh());
                         windowDraws++;
                     }
                     continue;
@@ -532,12 +545,14 @@ public final class EntityBatching {
                     batch.slotMesh[slot] = null;
                     ByteBufferBuilder bytes = batch.slotBytes[slot] != null ? batch.slotBytes[slot] : batch.bytes;
                     if (type.sortOnUpload()) mesh.sortQuads(bytes, RenderSystem.getVertexSorting());
-                    type.draw(mesh);
+                    BatchedUploads.add(type, mesh);
                     windowDraws++;
                 }
             }
+            BatchedUploads.drawQueued();
             if (DEBUG) nanosDraw += System.nanoTime() - drawing;
         } finally {
+            BatchedUploads.discard();
             for (List<Chunk> list : chunks) {
                 if (list == null) continue;
                 for (Chunk chunk : list) {
@@ -884,6 +899,11 @@ public final class EntityBatching {
                     BatchedDrawState.clearsHeld, BatchedDrawState.filtersSkipped);
             BatchedDrawState.uniformsSkipped = BatchedDrawState.uniformsSent = BatchedDrawState.unitsSkipped = 0;
             BatchedDrawState.clearsHeld = BatchedDrawState.filtersSkipped = 0;
+        }
+        if (BatchedUploads.usable()) {
+            Direct.LOGGER.info("Direct batched entities, shared vertex uploads: {} uploads for the draws that would have made {}",
+                    BatchedUploads.groupUploads, BatchedUploads.groupUploads + BatchedUploads.uploadsSaved);
+            BatchedUploads.groupUploads = BatchedUploads.uploadsSaved = 0;
         }
         windowDraws = windowUses = windows = barriers = layeredWindows = layers = copiedVertices = emptiedVertices = 0;
         nanosRects = nanosSolve = nanosSplit = nanosDraw = 0;
