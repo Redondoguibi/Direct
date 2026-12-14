@@ -180,6 +180,8 @@ dependencies {
 
 tasks.withType(Test).configureEach {
     useJUnitPlatform()
+    // Assertion messages (expected and actual) in the CI log, not only the failing line.
+    testLogging { exceptionFormat 'full' }
 }
 
 // Use the game's existing math/GL libraries for renderer regression tests.

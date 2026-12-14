@@ -78,7 +78,7 @@ final class Phase0Capture {
                 out.writeDouble(z);
                 out.writeFloat(distance);
                 out.writeBoolean(ClientConfig.FACE_CULLING.get());
-                out.writeBoolean(ClientConfig.USE_EXECUTE_INDIRECT.get());
+                out.writeBoolean(Dx12GlInterop.useExecuteIndirect());
                 out.writeInt(ClientConfig.UPLOAD_RING_BUFFER_MIB.get());
                 out.writeInt(ClientConfig.TERRAIN_ARENA_PAGE_MIB.get());
                 out.writeInt(ClientConfig.MAX_TERRAIN_ARENA_MIB.get());

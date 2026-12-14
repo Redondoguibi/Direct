@@ -95,6 +95,8 @@ Referência conceitual: Sodium (`RenderSectionManager`, estimadores de custo/tam
 > - Só DX12 + Lus, exploração (5 rodadas de 3×60 s): 76–95 FPS, p99 23–29 ms, 1–16 quadros acima de 50 ms por janela. Duas travadas de ~1 s apareceram numa rodada e não se repetiram nas outras quatro, sem causa encontrada (GC ≤ 30 ms; o JFR não gravou nesse harness, nem com `dumponexit` nem com `duration`). O servidor integrado atrasa até 2,3 s gerando terreno.
 > - Upload no Só DX12: ~520–640 ms por 60 s (~0,1 ms por quadro) e fila pendente vazia em todas as amostras. Um orçamento adaptativo de upload não tem o que ganhar nessa cena. O agendamento que importa é o de compilação do vanilla.
 > - Próximo passo: medir a latência entre a seção ficar suja e aparecer (por seção, p50/p95) antes de mudar a prioridade de compilação.
+> - **2026-12-08: medido** (rota de exploração padrão, sem edições, `5296931`). Depois do agendamento, p50 ~20 ms e p95 68–172 ms em regime nos dois modos (a primeira janela, com o carregamento, chega a 970 ms de p95). Desde a mudança, que inclui gerar o chunk e esperar entrar na vista: GL p50 2,2–6,2 s, p95 6,1–10,8 s, 3.891–5.747 seções por 20 s; Só DX12 p50 5,7–14,6 s, p95 9,0–17,1 s, só 795–3.959 seções por 20 s no meio da rota. A compilação em si não é o gargalo: no Só DX12 as seções esperam mais antes de serem agendadas. Investigar isso antes de qualquer estimador.
+> - **2026-12-08: instrumentação pronta.** `-Ddirect.sectionLatency=true` registra a cada 20 s, em `Direct section latency`, o tempo entre a mudança que deixa a seção obsoleta (edição de bloco, dados de chunk, seção reciclada pela `ViewArea`) e o `setCompiled` da malha nova, já com os uploads: edições do jogador e demais mudanças separadas, n, p50, p95 e máximo, mais o trecho depois do agendamento da compilação. Sem a chave, o mixin nem é aplicado. "Demais mudanças" inclui o tempo em que a seção esperou entrar na vista.
 
 ### [ ] D04 — Arenas gráficas eficientes e staging
 
@@ -120,6 +122,8 @@ Referência conceitual: Sodium (`RenderSectionManager`, estimadores de custo/tam
 - Reutilizar comandos, offsets, descriptors e bindings estáveis. Evitar reconstruir listas completas quando só uma região mudou.
 - Respeitar a ordenação de transparência, mudanças de shader e lifetime dos recursos. Invalidar corretamente em unload, compactação, reload e troca de modo.
 - Avaliar separadamente GL multi-draw por base vertex e indirect na UHD 630: o código registra que indirect pode ser mais lento nesse driver.
+
+> **Medido (2026-12-08), DX12:** `-Ddirect.dx12.executeIndirect=false` (um `DrawIndexedInstanced` por grupo de faces) contra `ExecuteIndirect`, Só DX12 + Lus, vista fixa: empate (94,9 contra 94,1–95,0 FPS; GPU das listas 4,1 ms nos dois). Detalhes em `docs/sodium-iris-tecnicas.md`.
 - Aceite: menor tempo de preparação/submissão CPU sem aumentar GPU time ou causar desenhos de geometria obsoleta.
 
 ### [ ] D06 — Ordenação translúcida e classificação de materiais
@@ -129,7 +133,13 @@ Referência conceitual: Sodium (`RenderSectionManager`, estimadores de custo/tam
 - Classificar materiais por alpha real somente se modelo, textura, animação e semântica do passe permitirem; preservar ordem de composição e compatibilidade com shaderpacks. Manter desabilitado para packs desconhecidos enquanto não validado.
 - Aceite: redução de tempo de sort/meshing e blend desnecessário; água, vidro, superfícies cruzadas, transparência de mods e resource packs corretos.
 
-> **Correção encontrada pela rota de exploração (2026-11-28): implementada e validada.** A otimização da ordenação continua não iniciada.
+> **Status (2026-12-08): ordem fixa implementada (`sodium.translucent_sort`, 1.9.9), ainda não medida no jogo.**
+> - Seções cujas faces translúcidas estão num plano só (tipo `NONE` do Sodium) ou em planos paralelos (`STATIC_NORMAL_RELATIVE`) recebem no meshing uma ordem válida de qualquer câmera e saem da reordenação do vanilla. Não ocupam mais as 15 vagas por bloco andado. O resto continua com o vanilla.
+> - Fica desligada com Raydiance, Iris e Oculus, e quando um resource pack troca `rendertype_translucent.json`/`.vsh`.
+> - Evidência até aqui: `TranslucentSortTest` (lançamento de raios contra 400 seções aleatórias, câmeras aleatórias, falha com a ordem invertida) e alvos dos mixins no bytecode. Medir com `-Ddirect.translucentSortDebug=true` (reordenações puladas) e A/B com `-Ddirect.opt.sodium.translucent_sort=false`. Detalhes em `docs/sodium-iris-tecnicas.md`.
+> - Pendente: o tipo `DYNAMIC` (reordenar só quando a câmera cruza um plano da seção) e a classificação de materiais por alpha.
+
+> **Correção encontrada pela rota de exploração (2026-11-28): implementada e validada.**
 > - Bug: no Só DX12, seções translúcidas (água, vidro) sumiam durante a exploração (`cannot draw core/rendertype_translucent (native draw failed: index count beyond index buffer)`, 3–64 desenhos por 600 quadros, em 2 de 2 rodadas de baseline). No vanilla 1.21.1, o buffer de um `ResortTransparencyTask` iniciado antes de um rebuild pode entrar na fila de uploads depois da malha nova, ainda com a contagem de quads antiga. O OpenGL lê além do buffer em silêncio; o desenho nativo recusa a seção inteira.
 > - Correção: `Dx12Shadow.uploadIndices` ignora um buffer reordenado cujo tamanho não seja `indexCount × bytes do tipo` da malha atual e mantém os índices válidos dela até a próxima reordenação (log uma vez). Pelo bytecode do 1.21.1, `MeshData.SortState` herda o tipo de índice do `DrawState`, então uma reordenação da malha atual sempre passa.
 > - Evidência: `StaleResortTest` (2 testes); 3 de 3 rodadas de exploração com a correção sem nenhum desenho translúcido perdido, cada uma com 1 buffer obsoleto ignorado.

@@ -22,7 +22,8 @@
     "RenderSystemShadowMixin",
     "ProfilerGpuProfileMixin",
     "WindowGpuProfileMixin",
-    "WindowCaptureMixin"
+    "WindowCaptureMixin",
+    "RenderSectionLatencyMixin"
   ],
   "injectors": {
     "defaultRequire": 1
