@@ -431,8 +431,122 @@ class OptimizationMixinTargetsTest {
         method(bytes, "<init>", "(I)V");
         method(bytes, "discard", "()V");
         method(bytes, "close", "()V");
+        // Name tags in vanilla order: who wrote which vertices (accessor), and copies of vertex ranges.
+        field(load("com/mojang/blaze3d/vertex/BufferBuilder"), "vertices", "I", false);
+        method(bytes, "reserve", "(I)J");
+        method(bytes, "build", "()Lcom/mojang/blaze3d/vertex/ByteBufferBuilder$Result;");
+        method(load("com/mojang/blaze3d/vertex/MeshData"), "<init>",
+                "(Lcom/mojang/blaze3d/vertex/ByteBufferBuilder$Result;Lcom/mojang/blaze3d/vertex/MeshData$DrawState;)V");
         method(load("com/mojang/blaze3d/vertex/MeshData"), "sortQuads",
                 "(Lcom/mojang/blaze3d/vertex/ByteBufferBuilder;Lcom/mojang/blaze3d/vertex/VertexSorting;)Lcom/mojang/blaze3d/vertex/MeshData$SortState;");
+    }
+
+    @Test
+    void batchedDrawState() throws IOException {
+        ClassNode shader = load("net/minecraft/client/renderer/ShaderInstance");
+        MethodNode apply = method(shader, "apply", "()V");
+        // apply() sends every uniform (one loop) and each sampler's unit; clear() binds program 0.
+        assertEquals(1, invocations(apply, Opcodes.INVOKEVIRTUAL, "com/mojang/blaze3d/shaders/Uniform", "upload", "()V"));
+        assertEquals(1, invocations(apply, Opcodes.INVOKESTATIC, "com/mojang/blaze3d/shaders/Uniform", "uploadInteger", "(II)V"));
+        MethodNode clear = method(shader, "clear", "()V");
+        assertEquals(1, invocations(clear, Opcodes.INVOKESTATIC, "com/mojang/blaze3d/shaders/ProgramManager", "glUseProgram", "(I)V"));
+        field(shader, "samplerNames", "Ljava/util/List;", true);
+        // A held program is bound again only when another one was bound: apply() compares with lastProgramId.
+        assertTrue(fieldReads(apply, Opcodes.GETSTATIC, "net/minecraft/client/renderer/ShaderInstance", "lastProgramId") > 0);
+        ClassNode uniform = load("com/mojang/blaze3d/shaders/Uniform");
+        MethodNode upload = method(uniform, "upload", "()V");
+        field(uniform, "location", "I", false);
+        field(uniform, "count", "I", true);
+        field(uniform, "intValues", "Ljava/nio/IntBuffer;", true);
+        field(uniform, "floatValues", "Ljava/nio/FloatBuffer;", true);
+        // upload() sends whatever the buffers hold: the values compared are the values sent.
+        assertTrue(invocations(upload, Opcodes.INVOKESPECIAL, "com/mojang/blaze3d/shaders/Uniform", "uploadAsFloat", "()V")
+                + invocations(upload, Opcodes.INVOKEVIRTUAL, "com/mojang/blaze3d/shaders/Uniform", "uploadAsFloat", "()V") == 1);
+        ClassNode texture = load("net/minecraft/client/renderer/texture/AbstractTexture");
+        MethodNode setFilter = method(texture, "setFilter", "(ZZ)V");
+        method(texture, "bind", "()V");
+        // setFilter binds the texture and sets its two filters; a skipped call still binds.
+        assertEquals(2, invocations(setFilter, Opcodes.INVOKESTATIC, "com/mojang/blaze3d/platform/GlStateManager", "_texParameter", "(III)V"));
+        assertEquals(1, invocations(setFilter, Opcodes.INVOKEVIRTUAL, "net/minecraft/client/renderer/texture/AbstractTexture", "bind", "()V"));
+    }
+
+    @Test
+    void batchedUploads() throws IOException {
+        // BatchedUploads replays vanilla's draw with the vertices at a base vertex of a shared buffer: the steps it
+        // repeats must be all the steps vanilla takes, in this order (a hook added here would be skipped there).
+        String vertexBuffer = "com/mojang/blaze3d/vertex/VertexBuffer", renderSystem = "com/mojang/blaze3d/systems/RenderSystem";
+        String shader = "net/minecraft/client/renderer/ShaderInstance", mesh = "Lcom/mojang/blaze3d/vertex/MeshData;";
+        String matrices = "Lorg/joml/Matrix4f;Lorg/joml/Matrix4f;L" + shader + ";";
+        ClassNode uploader = load("com/mojang/blaze3d/vertex/BufferUploader");
+        ClassNode buffer = load(vertexBuffer);
+        MethodNode inner = method(buffer, "_drawWithShader", "(" + matrices + ")V");
+        MethodNode draw = method(buffer, "draw", "()V");
+        java.util.List<String> indices = calls(method(buffer, "uploadIndexBuffer",
+                "(Lcom/mojang/blaze3d/vertex/MeshData$DrawState;Ljava/nio/ByteBuffer;)L" + renderSystem + "$AutoStorageIndexBuffer;"));
+        assertAll(
+                () -> assertEquals(java.util.List.of("net/minecraft/client/renderer/RenderType.setupRenderState()V",
+                        "com/mojang/blaze3d/vertex/BufferUploader.drawWithShader(" + mesh + ")V",
+                        "net/minecraft/client/renderer/RenderType.clearRenderState()V"),
+                        calls(method(load("net/minecraft/client/renderer/RenderType"), "draw", "(" + mesh + ")V")), "RenderType.draw"),
+                // On the render thread drawWithShader runs _drawWithShader right away (elsewhere it records a call).
+                () -> assertTrue(calls(method(uploader, "drawWithShader", "(" + mesh + ")V"))
+                        .contains("com/mojang/blaze3d/vertex/BufferUploader._drawWithShader(" + mesh + ")V"),
+                        () -> "BufferUploader.drawWithShader " + calls(method(uploader, "drawWithShader", "(" + mesh + ")V"))),
+                () -> assertEquals(java.util.List.of("com/mojang/blaze3d/vertex/BufferUploader.upload(" + mesh + ")L" + vertexBuffer + ";",
+                        renderSystem + ".getModelViewMatrix()Lorg/joml/Matrix4f;", renderSystem + ".getProjectionMatrix()Lorg/joml/Matrix4f;",
+                        renderSystem + ".getShader()L" + shader + ";", vertexBuffer + ".drawWithShader(" + matrices + ")V"),
+                        calls(method(uploader, "_drawWithShader", "(" + mesh + ")V")), "BufferUploader._drawWithShader"),
+                () -> assertTrue(calls(method(buffer, "drawWithShader", "(" + matrices + ")V"))
+                        .contains(vertexBuffer + "._drawWithShader(" + matrices + ")V"),
+                        () -> "VertexBuffer.drawWithShader " + calls(method(buffer, "drawWithShader", "(" + matrices + ")V"))),
+                () -> assertEquals(java.util.List.of("net/minecraft/client/Minecraft.getInstance()Lnet/minecraft/client/Minecraft;",
+                        "net/minecraft/client/Minecraft.getWindow()Lcom/mojang/blaze3d/platform/Window;",
+                        shader + ".setDefaultUniforms(Lcom/mojang/blaze3d/vertex/VertexFormat$Mode;Lorg/joml/Matrix4f;Lorg/joml/Matrix4f;"
+                                + "Lcom/mojang/blaze3d/platform/Window;)V",
+                        shader + ".apply()V", vertexBuffer + ".draw()V", shader + ".clear()V"), calls(inner), "VertexBuffer._drawWithShader"),
+                () -> assertEquals(1, fieldReads(inner, Opcodes.GETFIELD, vertexBuffer, "mode"), "_drawWithShader reads mode"),
+                // draw(): glDrawElements(mode.asGLMode, indexCount, index type of the sequential buffer) from offset 0.
+                () -> assertEquals(java.util.List.of(vertexBuffer + ".getIndexType()Lcom/mojang/blaze3d/vertex/VertexFormat$IndexType;",
+                        renderSystem + ".drawElements(III)V"), calls(draw), "VertexBuffer.draw"),
+                () -> assertEquals(1, fieldReads(draw, Opcodes.GETFIELD, "com/mojang/blaze3d/vertex/VertexFormat$Mode", "asGLMode"), "asGLMode"),
+                () -> assertEquals(1, fieldReads(draw, Opcodes.GETFIELD, "com/mojang/blaze3d/vertex/VertexFormat$IndexType", "asGLType"), "asGLType"),
+                () -> assertEquals(1, fieldReads(draw, Opcodes.GETFIELD, vertexBuffer, "indexCount"), "indexCount"),
+                () -> assertTrue(calls(method(buffer, "getIndexType", "()Lcom/mojang/blaze3d/vertex/VertexFormat$IndexType;"))
+                        .contains(renderSystem + "$AutoStorageIndexBuffer.type()Lcom/mojang/blaze3d/vertex/VertexFormat$IndexType;"),
+                        () -> "getIndexType " + calls(method(buffer, "getIndexType", "()Lcom/mojang/blaze3d/vertex/VertexFormat$IndexType;"))),
+                () -> assertEquals(java.util.List.of("com/mojang/blaze3d/platform/GlStateManager._drawElements(IIIJ)V"),
+                        calls(method(load(renderSystem), "drawElements", "(III)V")), "RenderSystem.drawElements"),
+                // Binding a VertexBuffer makes BufferUploader bind its own again; a sequential upload binds the shared
+                // index buffer into the bound vertex array.
+                () -> assertEquals(java.util.List.of("com/mojang/blaze3d/vertex/BufferUploader.invalidate()V",
+                        "com/mojang/blaze3d/platform/GlStateManager._glBindVertexArray(I)V"), calls(method(buffer, "bind", "()V")), "bind"),
+                () -> assertEquals(java.util.List.of("com/mojang/blaze3d/vertex/BufferUploader.invalidate()V",
+                        "com/mojang/blaze3d/platform/GlStateManager._glBindVertexArray(I)V"), calls(method(buffer, "unbind", "()V")), "unbind"),
+                () -> assertTrue(indices.contains(renderSystem + ".getSequentialBuffer(Lcom/mojang/blaze3d/vertex/VertexFormat$Mode;)L"
+                        + renderSystem + "$AutoStorageIndexBuffer;") && indices.contains(renderSystem + "$AutoStorageIndexBuffer.bind(I)V"),
+                        () -> "uploadIndexBuffer " + indices),
+                // The animated-texture hook BatchedUploads calls in place of this upload.
+                () -> method(uploader, "upload", "(" + mesh + ")L" + vertexBuffer + ";"));
+    }
+
+    /** The calls a method makes, in order, as owner.name+descriptor; render-thread assertions left out. */
+    private static java.util.List<String> calls(MethodNode method) {
+        java.util.List<String> calls = new java.util.ArrayList<>();
+        for (AbstractInsnNode instruction : method.instructions) {
+            if (!(instruction instanceof MethodInsnNode call)) continue;
+            if (call.owner.equals("com/mojang/blaze3d/systems/RenderSystem") && call.name.equals("assertOnRenderThread")) continue;
+            calls.add(call.owner + "." + call.name + call.desc);
+        }
+        return calls;
+    }
+
+    private static long fieldReads(MethodNode method, int opcode, String owner, String name) {
+        long count = 0;
+        for (AbstractInsnNode instruction : method.instructions) {
+            if (instruction instanceof org.objectweb.asm.tree.FieldInsnNode access && access.getOpcode() == opcode
+                    && access.owner.equals(owner) && access.name.equals(name)) count++;
+        }
+        return count;
     }
 
     @Test

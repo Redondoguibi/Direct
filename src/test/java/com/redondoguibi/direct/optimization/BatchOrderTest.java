@@ -110,6 +110,16 @@ class BatchOrderTest {
     }
 
     @Test
+    void tagSlackSwitch() {
+        assertEquals(0.5f, EntityBatching.slack(null), "default");
+        assertEquals(0f, EntityBatching.slack("0"), "exact");
+        assertEquals(0.25f, EntityBatching.slack(" 0.25 "));
+        assertEquals(0.5f, EntityBatching.slack("abc"), "unreadable: default");
+        assertEquals(0.5f, EntityBatching.slack("2"), "out of range: default");
+        assertEquals(0.5f, EntityBatching.slack("-1"), "out of range: default");
+    }
+
+    @Test
     void classificationRule() {
         // noBlend, equalDepth, lequalDepth, colorDepthWrite, noLayering
         assertEquals(OPAQUE, EntityBatching.classOf(true, false, true, true, true), "entity solid / cutout");
@@ -117,7 +127,8 @@ class BatchOrderTest {
         assertEquals(DECAL, EntityBatching.classOf(true, false, true, true, false), "armour (view offset layering)");
         assertEquals(TRANSLUCENT, EntityBatching.classOf(false, false, true, true, true), "entity translucent");
         assertEquals(TRANSLUCENT, EntityBatching.classOf(false, false, true, false, false), "shadow");
-        assertEquals(TRANSLUCENT, EntityBatching.classOf(true, false, false, false, true), "no depth test (see-through text)");
+        assertEquals(EntityBatching.SEE_THROUGH, EntityBatching.classOf(false, false, false, false, true), "no depth test (see-through text)");
+        assertEquals(EntityBatching.SEE_THROUGH, EntityBatching.classOf(true, false, false, true, true), "no depth test, opaque");
         assertEquals(TRANSLUCENT, EntityBatching.classOf(true, false, true, false, true), "opaque without depth write");
     }
 }
