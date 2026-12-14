@@ -173,6 +173,7 @@ Referências conceituais: ImmediatelyFast, Iris e otimizações de render imedia
 >   - `immediatelyfast.sampler_locations`: localizações de sampler guardadas no link.
 > - Testes: `QuadSortingTest`, `ModelCubesTest`, alvos no bytecode.
 > - Medido em duas rodadas A/B/B/A: FPS 63,2 → 65,1 (+2,9%) e p95 18,6 → 17,8 ms.
+> - **14/12:** `direct.dx12_unused_gl`. Enquanto o DX12 apresenta sozinho, o programa, os uniforms, os filtros de render type e os buffers imediatos não vão mais ao driver GL; os desenhos GL já eram cancelados. Entidades no Só DX12 + Lus: toda B acima de toda A em três rodadas A/B/B/A (+14% a +27% por rodada, CPU do quadro 4–8 ms menor). Vista parada com Lus: empate. Imagem igual, fora as animações.
 > - Pendente: `putBulkData` sem alocações, buffers imediatos persistentes (com D04) e cache de texto de placas.
 
 ### [ ] D09 — Recuperar instancing do Flywheel/Create em Só DX12

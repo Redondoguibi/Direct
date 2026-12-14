@@ -650,4 +650,35 @@ class OptimizationMixinTargetsTest {
         assertEquals(2, invocations(method(shader, "updateLocations", "()V"), Opcodes.INVOKESTATIC, "com/mojang/blaze3d/shaders/Uniform",
                 "glGetUniformLocation", "(ILjava/lang/CharSequence;)I"));
     }
+    @Test
+    void dx12UnusedGl() throws IOException {
+        ClassNode shader = load("net/minecraft/client/renderer/ShaderInstance");
+        assertEquals(1, invocations(method(shader, "apply", "()V"), Opcodes.INVOKESTATIC, "com/mojang/blaze3d/shaders/ProgramManager",
+                "glUseProgram", "(I)V"));
+        field(shader, "lastProgramId", "I", false);
+        ClassNode uniform = load("com/mojang/blaze3d/shaders/Uniform");
+        for (String name : new String[]{"uploadAsInteger", "uploadAsFloat", "uploadAsMatrix"}) method(uniform, name, "()V");
+        method(uniform, "uploadInteger", "(II)V");
+        // upload() sends every value on every call (vanilla's dirty test is empty), so nothing is lost by skipping a send.
+        MethodNode upload = method(uniform, "upload", "()V");
+        assertEquals(1, invocations(upload, Opcodes.INVOKESPECIAL, "com/mojang/blaze3d/shaders/Uniform", "uploadAsFloat", "()V")
+                + invocations(upload, Opcodes.INVOKEVIRTUAL, "com/mojang/blaze3d/shaders/Uniform", "uploadAsFloat", "()V"));
+        assertTrue(upload.instructions.size() > 0);
+        ClassNode buffer = load("com/mojang/blaze3d/vertex/VertexBuffer");
+        String glBufferData = "(ILjava/nio/ByteBuffer;I)V";
+        assertEquals(1, invocations(method(buffer, "uploadVertexBuffer",
+                "(Lcom/mojang/blaze3d/vertex/MeshData$DrawState;Ljava/nio/ByteBuffer;)Lcom/mojang/blaze3d/vertex/VertexFormat;"),
+                Opcodes.INVOKESTATIC, "com/mojang/blaze3d/systems/RenderSystem", "glBufferData", glBufferData));
+        assertEquals(1, invocations(method(buffer, "uploadIndexBuffer",
+                "(Lcom/mojang/blaze3d/vertex/MeshData$DrawState;Ljava/nio/ByteBuffer;)Lcom/mojang/blaze3d/systems/RenderSystem$AutoStorageIndexBuffer;"),
+                Opcodes.INVOKESTATIC, "com/mojang/blaze3d/systems/RenderSystem", "glBufferData", glBufferData));
+        field(load("com/mojang/blaze3d/vertex/VertexFormat"), "immediateDrawVertexBuffer", "Lcom/mojang/blaze3d/vertex/VertexBuffer;", false);
+        // clear() unbinds the program and resets the cache, so the next apply binds again.
+        assertEquals(1, invocations(method(shader, "clear", "()V"), Opcodes.INVOKESTATIC, "com/mojang/blaze3d/shaders/ProgramManager",
+                "glUseProgram", "(I)V"));
+        assertEquals(2, invocations(method(load("net/minecraft/client/renderer/texture/AbstractTexture"), "setFilter", "(ZZ)V"),
+                Opcodes.INVOKESTATIC, "com/mojang/blaze3d/platform/GlStateManager", "_texParameter", "(III)V"));
+        assertEquals(1, invocations(method(load("com/mojang/blaze3d/platform/GlStateManager"), "_texParameter", "(III)V"),
+                Opcodes.INVOKESTATIC, "org/lwjgl/opengl/GL11", "glTexParameteri", "(III)V"));
+    }
 }

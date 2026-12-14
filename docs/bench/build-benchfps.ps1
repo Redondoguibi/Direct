@@ -1,6 +1,6 @@
 # Builds the test-only benchfps mod against the harness classpath ($Root\clientcp, the file run-case.ps1 uses) and
-# writes $Out (default $Root\benchfps-1.2.0.jar). Copy it into a case's mods folder.
-param([Parameter(Mandatory)][string]$Root, [string]$Out = (Join-Path $Root "benchfps-1.2.0.jar"))
+# writes $Out (default $Root\benchfps-1.2.1.jar). Copy it into a case's mods folder.
+param([Parameter(Mandatory)][string]$Root, [string]$Out = (Join-Path $Root "benchfps-1.2.1.jar"))
 $ErrorActionPreference = "Stop"
 $source = Join-Path $PSScriptRoot "benchfps"
 $work = Join-Path ([IO.Path]::GetTempPath()) ("benchfps-build-" + [guid]::NewGuid())

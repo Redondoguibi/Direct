@@ -134,7 +134,13 @@ public final class OptimizationSettings {
         SAMPLER_LOCATIONS("immediatelyfast.sampler_locations", "ImmediatelyFast / Sodium shader sampler location cache",
                 "Applying a shader uses the sampler locations stored when it was linked instead of asking the driver for"
                         + " each one again before every draw setup.",
-                List.of("immediatelyfast"), "ShaderInstanceSamplerLocationMixin");
+                List.of("immediatelyfast"), "ShaderInstanceSamplerLocationMixin"),
+        DX12_UNUSED_GL("direct.dx12_unused_gl", "Direct (DX12-only presentation)",
+                "While DX12 alone draws and shows the frame (a shader pack or DX12 effect is in use), OpenGL no longer"
+                        + " receives the program binds, uniform values, render-type texture filters and immediate vertex"
+                        + " uploads that only fed its own draws, which are cancelled. The DX12 image is unchanged.",
+                List.of(), "ShaderInstanceUnusedGlMixin", "UniformUnusedGlMixin", "VertexBufferUnusedGlMixin",
+                "VertexFormatImmediateAccessor", "AbstractTextureUnusedGlMixin", "GlStateManagerUnusedGlMixin");
 
         public final String key;
         public final String inspiration;

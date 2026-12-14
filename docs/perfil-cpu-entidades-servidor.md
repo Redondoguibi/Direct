@@ -26,6 +26,10 @@ Pedido: "Faça meu mod otimizar mais FPS e cálculos internos." Base: `38c7331` 
   - nas cenas limitadas pela GPU (GL parado, Só DX12 + Lus), nada muda.
 
   Detalhes e tabelas abaixo.
+- **14/12: quinta otimização, `direct.dx12_unused_gl`.** No Só DX12 + Lus com a cena de entidades a GPU fica em 78% e o perfil mostrou ~40% do tempo nativo da render thread em chamadas GL que não servem para nada enquanto o DX12 apresenta: os desenhos do GL já são cancelados, mas o programa, os uniforms, os filtros e os buffers imediatos continuavam indo ao driver. A chave corta só essas chamadas.
+  - Entidades, Só DX12 + Lus: B acima de A nas 12 execuções de três rodadas A/B/B/A (+14% a +27% por rodada; a CPU do quadro cai 4–8 ms);
+  - vista parada com Lus (limitada pela GPU): empate (96,6 contra 96,9 FPS);
+  - imagem do DX12 com e sem a chave: diferença só nas animações, menor que entre duas execuções A.
 
 ## Como medi
 
@@ -94,6 +98,27 @@ Pedido: "Faça meu mod otimizar mais FPS e cálculos internos." Base: `38c7331` 
   - alvos no bytecode: nenhum nível sobrescreve o método, e o vanilla infla a caixa e consulta `getEntities` uma vez.
 - **Quando fica desligado.** Com Lithium, Canary ou Radium.
 
+### 5. Chamadas GL que o Só DX12 não usa (`direct.dx12_unused_gl`, 14/12/2026)
+
+Quando o DX12 desenha e mostra o quadro sozinho (Só DX12 com shader pack ou efeito DX12, `SKIP_GL && presenting()`), o Direct já cancela `VertexBuffer.draw`, `_clear` e os blits do GL. O resto do caminho do vanilla continuava falando com o driver GL, e nada disso chega à tela:
+
+- `ShaderInstance.apply` e `clear` ligam e desligam o programa a cada desenho (`glUseProgram`, 19,9% do tempo nativo da render thread no perfil);
+- os uniforms vão por `glUniform*` (~5%);
+- os buffers imediatos do `BufferUploader` reenviam vértices e índices com `glBufferData` (6,4%);
+- `AbstractTexture.setFilter`, chamado por todo render type, manda dois `glTexParameteri` (4,1%).
+
+Com a chave ligada (padrão), essas chamadas não vão ao driver enquanto o DX12 apresenta:
+
+- **Programa.** O `glUseProgram` de `apply` e o `glUseProgram(0)` de `clear` são pulados. O cache do vanilla (`lastProgramId`) é zerado antes do próximo `apply` se o GL voltar a desenhar.
+- **Uniforms.** Só a chamada GL dentro de `uploadAsInteger`, `uploadAsFloat`, `uploadAsMatrix` e `Uniform.uploadInteger` é pulada. `Uniform.upload()` continua rodando, com os injetores do lote de entidades. O espelho do DX12 lê os valores dos buffers da CPU, como antes. O vanilla reenvia todos os uniforms a cada `apply`, então o GL os recebe de novo assim que voltar a desenhar.
+- **Buffers.** Só o buffer imediato do formato (`VertexFormat.immediateDrawVertexBuffer`, que recebe upload antes de todo desenho) deixa de mandar o `glBufferData`. O espelho do DX12 copia do `MeshData` no começo do `upload`. Seções e buffers de outros mods, que recebem upload uma vez e desenham várias, continuam indo ao GL.
+- **Filtros.** Só os dois `glTexParameteri` de dentro de `setFilter` são pulados. O espelho do DX12 continua vendo o parâmetro no começo de `_texParameter`. Como todo render type chama `setFilter` ao ser montado, o GL recebe os filtros de novo assim que voltar a desenhar; parâmetros postos em outros lugares (criação de textura) continuam indo.
+- **Ficam como estão:** binds de textura e de unidade (os uploads de textura dependem deles e o cache do `GlStateManager` precisa bater com o GL), `glEnable`/`glDisable` e o resto do estado com cache.
+
+O DX12 apresenta até o fim da sessão depois que algo pede o DX12 (`Dx12Shadow.afterDisplay`). Só uma falha do backend devolveria o desenho ao GL, e os pontos acima cobrem esse caso.
+
+Testes: `OptimizationMixinTargetsTest.dx12UnusedGl` confere no bytecode do 1.21.1 cada chamada embrulhada (um `glUseProgram` em `apply` e um em `clear`, um `glBufferData` em cada upload, dois `_texParameter` em `setFilter`, um `glTexParameteri` em `_texParameter`) e os campos `lastProgramId` e `immediateDrawVertexBuffer`.
+
 ## Medições
 
 ### Cena de entidades, GL, lote de entidades ligado (`-Ddirect.opt.iris.batched_entities=true`)
@@ -139,12 +164,46 @@ A = `-Ddirect.opt.lithium.entity_collisions=false`, B = ligada.
 - **Em geral.** O ganho aparece onde muitos mobs se encostam (fazendas, currais, aldeias cheias). Com eles espalhados, a varredura já era barata.
 - **FPS.** Não muda: o servidor roda em outra thread e não limita o quadro aqui.
 
+### Só DX12 + Lus: chamadas GL não usadas (`direct.dx12_unused_gl`, 14/12)
+
+Mundo `bench`, Lus, flags do Só DX12 do harness (`-Ddirect.phase1.shadow=true -Ddirect.phase1.present=true -Ddirect.phase1.skipGl=true`). A = `-Ddirect.opt.direct.dx12_unused_gl=false`, B = ligada. Versão 1: programa em `apply`, uniforms e buffers imediatos. Versão 2: também o `glUseProgram(0)` de `clear` e os filtros de `setFilter`.
+
+O Roblox Studio estava aberto e usou a GPU de forma variável. Registrei o uso da GPU por processo a cada 10 s nas rodadas da versão 2 (`docs/bench/gpulog.ps1`). "CPU do quadro" é o "rest of CPU" do log `Direct DX12 backend timing`.
+
+| Cena | Rodada | Execução | FPS | p95 (ms) | p99 (ms) | CPU do quadro (ms) |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| Entidades | 1 (v1) | 1 A | 33,9 | 34,49 | 39,04 | 29,39 |
+| | | 2 B | 38,9 | 30,27 | 35,00 | 25,60 |
+| | | 3 B | 39,5 | 29,69 | 35,25 | 25,15 |
+| | | 4 A | 27,6 | 51,89 | 63,27 | 36,55 |
+| | 2 (v1) | 1 B | 35,4 | 34,79 | 41,55 | 28,15 |
+| | | 2 A | 26,1 | 53,08 | 69,22 | 36,99 |
+| | | 3 A | 29,3 | 42,39 | 52,43 | 33,99 |
+| | | 4 B | 33,8 | 38,32 | 45,94 | 29,59 |
+| | 3 (v2) | 1 A | 23,0 | 55,68 | 68,59 | 42,94 |
+| | | 2 B | 27,0 | 48,85 | 56,39 | 36,81 |
+| | | 3 B | 26,2 | 51,96 | 63,03 | 37,28 |
+| | | 4 A | 23,8 | 54,44 | 62,68 | 41,22 |
+| Vista parada | v1 | 1 A | 86,5 | 16,44 | 18,08 | 4,52 |
+| | | 2 B | 81,9 | 17,42 | 19,44 | 4,53 |
+| | | 3 B | 81,7 | 17,53 | 19,65 | 4,56 |
+| | | 4 A | 85,5 | 16,64 | 18,71 | 4,50 |
+| | v2 | 1 B | 96,6 | 12,34 | 13,30 | 3,68 |
+| | | 2 A | 96,9 | 12,37 | 13,21 | 3,88 |
+| | | 3 A | 80,5 | 17,63 | 19,97 | 4,94 |
+| | | 4 B | 49,3 | 37,29 | 42,48 | 7,23 |
+
+- **Entidades (limitada pela CPU).** Nas três rodadas, toda B ficou acima de toda A da mesma rodada. Média por rodada: +27% na 1 (com a A 4 perturbada; contra a A 1 só, +16%), +25% na 2, +14% na 3. A CPU do quadro cai 4–8 ms. A rodada 3 rodou com o Roblox Studio usando 50–85% da GPU, por isso os números absolutos são menores.
+- **Vista parada (limitada pela GPU).** Na rodada v1, B ficou 5% abaixo, com a GPU mais lenta nas duas B (quadro de GPU 11,5 → 12,1 ms) e a CPU igual. O Studio usava ~19% da GPU naquela hora. Na v2, em ordem B/A/A/B, as duas primeiras, sem o Studio na GPU, empatam (96,6 contra 96,9). A partir das 12h07 o Studio passou a usar até 71% da GPU, e as duas últimas caíram para 80,5 e 49,3. Leio como empate: a chave não mexe em nada da GPU.
+- **v1 contra v2.** Com esse ruído, não dá para separar o ganho do `glUseProgram(0)` e dos filtros.
+- **Imagem.** Com o `benchfps` 1.2.1 (`-Dbenchfps.screenshots=25,30,35,40`), capturei o alvo principal pelo DX12 (`Dx12Shadow.readback`, o que o DXGI mostra) aos 25, 30, 35 e 40 s, com a chave desligada, com a v1 e com a v2. A diferença média é 0,6/255 (0,5–0,6% dos pixels acima de 24) entre A e v1, e 1,2–1,3/255 (1,4%) entre A e v2. Entre duas execuções A ela é 1,1/255 (1,3%). Nas três comparações, os pixels que mudam são os creepers carregados, o fogo dos blazes, os banners e os itens girando nas molduras.
+
 ## O que o perfil mostrou e ficou para depois
 
 - **GL parado.** Juntar as passadas pela lista de seções visíveis numa só e guardar as listas entre quadros iguais cortaria ~40% do Java da render thread. Mas a cena é limitada pela GPU: só vale em CPUs mais fracas ou com a GPU folgada.
 - **`idleFrame` do DX12 ocioso.** No GL do modo padrão (só DX12 sem pack), o backend ainda envia por quadro os uploads espelhados. Foi 14% do tempo nativo da render thread no GL parado e 3% nas entidades. Adiar o espelho até o DX12 ser pedido exige ressincronizar texturas e malhas.
 - **Itens nas molduras.** `putBulkData` do NeoForge aloca dois arrays, um `MemoryStack` e uma view de buffer por quad. Uma versão direta tiraria parte dos 22% de `putBulkData`, mas o grosso é o próprio `addVertex`.
-- **`glBufferData` (20% do nativo nas entidades).** Os buffers imediatos são reenviados a cada desenho. Staging persistente é D04.
+- **`glBufferData` (20% do nativo nas entidades).** Os buffers imediatos são reenviados a cada desenho. Staging persistente é D04. No Só DX12 enquanto o DX12 apresenta, o item 5 já corta esse envio.
 - **Servidor:**
   - colisão com blocos (10% do tick): o caminho rápido do Lithium para caixas alinhadas;
   - POI dos aldeões (5%);

@@ -9,6 +9,7 @@ import java.util.Arrays;
 import java.util.Locale;
 
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.Screenshot;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.phys.Vec3;
@@ -23,7 +24,8 @@ import net.neoforged.neoforge.event.tick.ServerTickEvent;
  * Benchmark-only frame logger, identical for every renderer stack (Direct, Sodium/Iris, vanilla). Not shipped.
  * Counts frames only while a world is shown without a screen, and writes one CSV row per 60 s window to
  * logs/bench-fps.csv: frames, FPS (frames / wall time), frame-time percentiles, the slowest frame, frames over 50 ms
- * and the camera route, and (1.2.0) the integrated server's mean and 95th-percentile tick time in the window.
+ * and the camera route, and (1.2.0) the integrated server's mean and 95th-percentile tick time in the window. 1.2.1
+ * can save screenshots at given seconds ({@code benchfps.screenshots}).
  *
  * <p>{@code -Dbenchfps.route=explore} flies the player (spectator, singleplayer) in a straight line so new chunks keep
  * loading: {@code benchfps.speed} blocks per second (default 11, creative sprint-flying), heading {@code benchfps.yaw}
@@ -40,6 +42,13 @@ public final class BenchFps {
     private static final float YAW = Float.parseFloat(System.getProperty("benchfps.yaw", "-90"));
     private static final float PITCH = Float.parseFloat(System.getProperty("benchfps.pitch", "15"));
     private final long[] samples = new long[1 << 16];
+    // 1.2.1: -Dbenchfps.screenshots=25,30,35 saves the main render target to screenshots/bench-<n>.png that many seconds
+    // after the first in-world frame. It works with the window hidden: read back from OpenGL, or from Direct's DX12 copy
+    // while DX12 alone draws and shows the frame (OpenGL's target is never drawn then).
+    private static final double[] SHOTS = java.util.Arrays.stream(System.getProperty("benchfps.screenshots", "").split(","))
+            .map(String::trim).filter(t -> !t.isEmpty()).mapToDouble(Double::parseDouble).toArray();
+    private long firstFrame;
+    private int shotIndex;
     private int count;
     private long previous;
     private long windowStart;
@@ -105,6 +114,12 @@ public final class BenchFps {
             }
             return;
         }
+        if (firstFrame == 0) firstFrame = now;
+        while (shotIndex < SHOTS.length && now - firstFrame >= (long) (SHOTS[shotIndex] * 1e9)) {
+            if (!dx12Shot(minecraft, "bench-" + shotIndex + ".png"))
+                Screenshot.grab(minecraft.gameDirectory, "bench-" + shotIndex + ".png", minecraft.getMainRenderTarget(), message -> System.out.println("benchfps: GL screenshot: " + message.getString()));
+            shotIndex++;
+        }
         if (previous != 0 && count < samples.length) samples[count++] = now - previous;
         previous = now;
         if (windowStart == 0) windowStart = now;
@@ -146,6 +161,41 @@ public final class BenchFps {
             Files.writeString(file, row, StandardCharsets.UTF_8, StandardOpenOption.APPEND);
         } catch (IOException ignored) {
             // A benchmark row lost to IO is visible as a missing line; never disturb the game.
+        }
+    }
+
+    /** DX12-only presentation: OpenGL's main target is never drawn, so read Direct's DX12 copy of it instead. */
+    private static boolean dx12Shot(Minecraft minecraft, String name) {
+        try {
+            Class<?> shadow = Class.forName("com.redondoguibi.direct.backend.Dx12Shadow");
+            if (!shadow.getField("SKIP_GL").getBoolean(null) || !(Boolean) shadow.getMethod("presenting").invoke(null)) return false;
+            var target = minecraft.getMainRenderTarget();
+            int w = target.width, h = target.height;
+            java.nio.ByteBuffer pixels = org.lwjgl.system.MemoryUtil.memAlloc(w * h * 4);
+            try {
+                shadow.getMethod("readback", int.class, java.nio.ByteBuffer.class).invoke(null, target.getColorTextureId(), pixels);
+                try (var image = new com.mojang.blaze3d.platform.NativeImage(w, h, false)) {
+                    for (int y = 0; y < h; y++) {
+                        int row = (h - 1 - y) * w * 4; // OpenGL rows are bottom-up
+                        for (int x = 0; x < w; x++) {
+                            int i = row + x * 4;
+                            int r = pixels.get(i) & 255, g = pixels.get(i + 1) & 255, b = pixels.get(i + 2) & 255;
+                            image.setPixelRGBA(x, y, 0xFF000000 | b << 16 | g << 8 | r);
+                        }
+                    }
+                    Path dir = minecraft.gameDirectory.toPath().resolve("screenshots");
+                    Files.createDirectories(dir);
+                    image.writeToFile(dir.resolve(name));
+                }
+            } finally {
+                org.lwjgl.system.MemoryUtil.memFree(pixels);
+            }
+            System.out.println("benchfps: DX12 screenshot " + name);
+            return true;
+        } catch (ReflectiveOperationException | RuntimeException | IOException | LinkageError e) {
+            System.out.println("benchfps: DX12 screenshot " + name + " failed: " + e);
+            e.printStackTrace(System.out);
+            return false;
         }
     }
 
