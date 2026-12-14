@@ -588,4 +588,97 @@ class OptimizationMixinTargetsTest {
                 "net/minecraft/client/renderer/chunk/SectionRenderDispatcher$RenderSection", "resortTransparency", resort));
         method(levelRenderer, "allChanged", "()V");
     }
+    @Test
+    void radixQuadSort() throws IOException {
+        ClassNode sorting = load("com/mojang/blaze3d/vertex/VertexSorting");
+        MethodNode byDistance = method(sorting, "byDistance",
+                "(Lcom/mojang/blaze3d/vertex/VertexSorting$DistanceFunction;)Lcom/mojang/blaze3d/vertex/VertexSorting;");
+        assertTrue((byDistance.access & Opcodes.ACC_STATIC) != 0, "byDistance(DistanceFunction) must stay static");
+        // The two other factories and both constants are built through it, so one injection covers every sorter.
+        assertEquals(1, invocations(method(sorting, "byDistance", "(Lorg/joml/Vector3f;)Lcom/mojang/blaze3d/vertex/VertexSorting;"),
+                Opcodes.INVOKESTATIC, "com/mojang/blaze3d/vertex/VertexSorting", "byDistance",
+                "(Lcom/mojang/blaze3d/vertex/VertexSorting$DistanceFunction;)Lcom/mojang/blaze3d/vertex/VertexSorting;"));
+        method(load("com/mojang/blaze3d/vertex/VertexSorting$DistanceFunction"), "apply", "(Lorg/joml/Vector3f;)F");
+    }
+
+    @Test
+    void modelCubeCorners() throws IOException {
+        ClassNode cube = load("net/minecraft/client/model/geom/ModelPart$Cube");
+        method(cube, "compile", "(Lcom/mojang/blaze3d/vertex/PoseStack$Pose;Lcom/mojang/blaze3d/vertex/VertexConsumer;III)V");
+        field(cube, "polygons", "[Lnet/minecraft/client/model/geom/ModelPart$Polygon;", true);
+        ClassNode polygon = load("net/minecraft/client/model/geom/ModelPart$Polygon");
+        field(polygon, "vertices", "[Lnet/minecraft/client/model/geom/ModelPart$Vertex;", true);
+        field(polygon, "normal", "Lorg/joml/Vector3f;", true);
+        ClassNode vertex = load("net/minecraft/client/model/geom/ModelPart$Vertex");
+        field(vertex, "pos", "Lorg/joml/Vector3f;", true);
+        field(vertex, "u", "F", true);
+        field(vertex, "v", "F", true);
+    }
+
+    @Test
+    void entityCollisions() throws IOException {
+        method(load("net/minecraft/world/level/CommonLevelAccessor"), "getEntityCollisions",
+                "(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/phys/AABB;)Ljava/util/List;");
+        ClassNode section = load("net/minecraft/world/level/entity/EntitySection");
+        method(section, "add", "(Lnet/minecraft/world/level/entity/EntityAccess;)V");
+        method(section, "remove", "(Lnet/minecraft/world/level/entity/EntityAccess;)Z");
+        method(load("net/minecraft/world/level/Level"), "getEntities", "()Lnet/minecraft/world/level/entity/LevelEntityGetter;");
+        field(load("net/minecraft/world/level/entity/LevelEntityGetterAdapter"), "sectionStorage",
+                "Lnet/minecraft/world/level/entity/EntitySectionStorage;", true);
+        method(load("net/minecraft/world/level/entity/EntitySectionStorage"), "forEachAccessibleNonEmptySection",
+                "(Lnet/minecraft/world/phys/AABB;Lnet/minecraft/util/AbortableIterationConsumer;)V");
+        // No class between Level and CommonLevelAccessor overrides the default method the mixin patches.
+        for (String level : new String[]{"net/minecraft/world/level/Level", "net/minecraft/server/level/ServerLevel",
+                "net/minecraft/client/multiplayer/ClientLevel"})
+            assertTrue(load(level).methods.stream().noneMatch(m -> m.name.equals("getEntityCollisions")), level + " overrides getEntityCollisions");
+        // Vanilla's test: the box inflated by 1e-7, sections from getEntities, predicate canCollideWith/canBeCollidedWith.
+        MethodNode collisions = method(load("net/minecraft/world/level/EntityGetter"), "getEntityCollisions",
+                "(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/phys/AABB;)Ljava/util/List;");
+        assertEquals(1, invocations(collisions, Opcodes.INVOKEVIRTUAL, "net/minecraft/world/phys/AABB", "inflate", "(D)Lnet/minecraft/world/phys/AABB;"));
+        assertEquals(1, invocations(collisions, Opcodes.INVOKEINTERFACE, "net/minecraft/world/level/EntityGetter", "getEntities",
+                "(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/phys/AABB;Ljava/util/function/Predicate;)Ljava/util/List;"));
+    }
+    @Test
+    void samplerLocations() throws IOException {
+        ClassNode shader = load("net/minecraft/client/renderer/ShaderInstance");
+        // Exactly one lookup in apply(): the sampler loop's; uniforms already use stored locations.
+        assertEquals(1, invocations(method(shader, "apply", "()V"), Opcodes.INVOKESTATIC, "com/mojang/blaze3d/shaders/Uniform",
+                "glGetUniformLocation", "(ILjava/lang/CharSequence;)I"));
+        field(shader, "samplerNames", "Ljava/util/List;", true);
+        field(shader, "samplerLocations", "Ljava/util/List;", true);
+        // updateLocations fills samplerLocations in samplerNames order (one lookup per sampler and per uniform).
+        assertEquals(2, invocations(method(shader, "updateLocations", "()V"), Opcodes.INVOKESTATIC, "com/mojang/blaze3d/shaders/Uniform",
+                "glGetUniformLocation", "(ILjava/lang/CharSequence;)I"));
+    }
+    @Test
+    void dx12UnusedGl() throws IOException {
+        ClassNode shader = load("net/minecraft/client/renderer/ShaderInstance");
+        assertEquals(1, invocations(method(shader, "apply", "()V"), Opcodes.INVOKESTATIC, "com/mojang/blaze3d/shaders/ProgramManager",
+                "glUseProgram", "(I)V"));
+        field(shader, "lastProgramId", "I", false);
+        ClassNode uniform = load("com/mojang/blaze3d/shaders/Uniform");
+        for (String name : new String[]{"uploadAsInteger", "uploadAsFloat", "uploadAsMatrix"}) method(uniform, name, "()V");
+        method(uniform, "uploadInteger", "(II)V");
+        // upload() sends every value on every call (vanilla's dirty test is empty), so nothing is lost by skipping a send.
+        MethodNode upload = method(uniform, "upload", "()V");
+        assertEquals(1, invocations(upload, Opcodes.INVOKESPECIAL, "com/mojang/blaze3d/shaders/Uniform", "uploadAsFloat", "()V")
+                + invocations(upload, Opcodes.INVOKEVIRTUAL, "com/mojang/blaze3d/shaders/Uniform", "uploadAsFloat", "()V"));
+        assertTrue(upload.instructions.size() > 0);
+        ClassNode buffer = load("com/mojang/blaze3d/vertex/VertexBuffer");
+        String glBufferData = "(ILjava/nio/ByteBuffer;I)V";
+        assertEquals(1, invocations(method(buffer, "uploadVertexBuffer",
+                "(Lcom/mojang/blaze3d/vertex/MeshData$DrawState;Ljava/nio/ByteBuffer;)Lcom/mojang/blaze3d/vertex/VertexFormat;"),
+                Opcodes.INVOKESTATIC, "com/mojang/blaze3d/systems/RenderSystem", "glBufferData", glBufferData));
+        assertEquals(1, invocations(method(buffer, "uploadIndexBuffer",
+                "(Lcom/mojang/blaze3d/vertex/MeshData$DrawState;Ljava/nio/ByteBuffer;)Lcom/mojang/blaze3d/systems/RenderSystem$AutoStorageIndexBuffer;"),
+                Opcodes.INVOKESTATIC, "com/mojang/blaze3d/systems/RenderSystem", "glBufferData", glBufferData));
+        field(load("com/mojang/blaze3d/vertex/VertexFormat"), "immediateDrawVertexBuffer", "Lcom/mojang/blaze3d/vertex/VertexBuffer;", false);
+        // clear() unbinds the program and resets the cache, so the next apply binds again.
+        assertEquals(1, invocations(method(shader, "clear", "()V"), Opcodes.INVOKESTATIC, "com/mojang/blaze3d/shaders/ProgramManager",
+                "glUseProgram", "(I)V"));
+        assertEquals(2, invocations(method(load("net/minecraft/client/renderer/texture/AbstractTexture"), "setFilter", "(ZZ)V"),
+                Opcodes.INVOKESTATIC, "com/mojang/blaze3d/platform/GlStateManager", "_texParameter", "(III)V"));
+        assertEquals(1, invocations(method(load("com/mojang/blaze3d/platform/GlStateManager"), "_texParameter", "(III)V"),
+                Opcodes.INVOKESTATIC, "org/lwjgl/opengl/GL11", "glTexParameteri", "(III)V"));
+    }
 }
