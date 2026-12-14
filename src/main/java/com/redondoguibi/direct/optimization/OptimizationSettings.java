@@ -99,14 +99,14 @@ public final class OptimizationSettings {
                 List.of("sodium", "embeddium", "rubidium"), List.of("raydiance", "iris", "oculus"),
                 "LevelRendererFogOcclusionMixin"),
         BATCHED_ENTITIES("iris.batched_entities", "Iris batchedentityrendering (FullyBufferedMultiBufferSource)",
-                "Experimental, off by default. Entities and block entities keep one buffer per render type and draw each"
+                "Entities and block entities keep one buffer per render type and draw each"
                         + " type once (opaque, then decals, then translucent, in the order each model used them) instead of"
                         + " one draw every time the next model switches texture. Name tags keep vanilla's order against"
                         + " the entities they cover (-Ddirect.batchingTagOrder=false draws them after every entity;"
                         + " -Ddirect.batchingTagSlack=0 also darkens the top of their own entity's head, pixel-exact). Between"
                         + " the batched draws the program and textures stay bound and repeated uniforms, sampler units and"
                         + " texture filters are not sent again (-Ddirect.batchingKeepState=false sends them as vanilla).",
-                List.of("iris", "oculus", "immediatelyfast"), List.of(), false,
+                List.of("iris", "oculus", "immediatelyfast"), List.of(), true,
                 "BufferSourceBatchingMixin", "LevelRendererBatchingMixin", "BufferBuilderVerticesAccessor",
                 "ShaderInstanceBatchedStateMixin", "UniformBatchedStateMixin", "AbstractTextureBatchedStateMixin"),
         TRANSLUCENT_SORT("sodium.translucent_sort", "Sodium translucency sorting (sort types NONE and STATIC_NORMAL_RELATIVE)",

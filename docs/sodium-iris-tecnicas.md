@@ -13,7 +13,7 @@ Por que o Sodium (e o Sodium + Iris com shaderpack) otimiza tanto, por que ele p
   - Só DX12 + Lus: 79–100 FPS contra 70 do Sodium + Iris + Mellow ([fase4-dx12-total.md](fase4-dx12-total.md), PR #2).
 - **O que faltava e entrou nesta versão (1.9.9):**
   - fog occlusion do Sodium;
-  - entidades e block entities em lote, do Iris (experimental);
+  - entidades e block entities em lote, do Iris, com as plaquinhas de nome na ordem do vanilla;
   - chave de A/B para `ExecuteIndirect` contra desenho direto no terreno DX12;
   - chaves `-D` para todas as otimizações.
 - **O que ainda falta:**
@@ -47,7 +47,7 @@ As comparações do repositório são de cena parada, num mundo de bench sem mod
 | Animar só texturas visíveis | Sodium | Feito | [otimizacoes-cpu-render.md](otimizacoes-cpu-render.md) |
 | Amostras de bioma no meshing | Sodium `BiomeColorCache` | Feito (só a amostragem) | checklist, item 18 |
 | Faces contra cubo sólido sem cache | Sodium `BlockOcclusionCache` | Feito | [otimizacoes-cpu-render.md](otimizacoes-cpu-render.md) |
-| **Entidades em lote por `RenderType`** | Iris `FullyBufferedMultiBufferSource` | **Novo, experimental** (`iris.batched_entities`) | abaixo |
+| **Entidades em lote por `RenderType`** | Iris `FullyBufferedMultiBufferSource` | **Novo, ligado** (`iris.batched_entities`) | abaixo |
 | Recorte de casters de sombra | Iris | Feito (`shadowCasterCulling`) | [fase4-dx12-total.md](fase4-dx12-total.md) |
 | Pack sem ida e volta entre APIs | Iris (pack dentro do Sodium) | Feito no Só DX12 | [fase4-dx12-total.md](fase4-dx12-total.md) |
 | Passes só quando a opção do pack usa | Iris | Feito (`whenAny` do Raydiance) | `shaderpacks-1.9.md` do Raydiance |
@@ -116,7 +116,7 @@ Seções puladas em regime: ~70% debaixo d'água e ~71% no Nether (GL). No Só D
 
 Seções puladas em regime: ~71% no Nether e ~70% debaixo d'água. Capturas de A e B na mesma posição (cinco quadros por cena): as diferenças ficam em 0,00–0,16% dos pixels, só partículas e a animação da água, do mesmo tamanho que entre dois quadros da mesma execução. Nenhum erro do Direct.
 
-### Entidades e block entities em lote (`iris.batched_entities`, experimental, desligado)
+### Entidades e block entities em lote (`iris.batched_entities`, ligado)
 
 **Como o vanilla faz.** Ele dá um buffer compartilhado a todo `RenderType` sem buffer fixo, como texturas de entidade, texto e sombra. Pedir outro tipo desenha o anterior. Quando modelos de texturas diferentes se alternam, quase todo modelo vira um draw.
 
@@ -143,9 +143,10 @@ Dentro de cada classe vale a ordem do `BatchOrder`, uma reimplementação da ide
 
 Tipos com buffer fixo (folhas de blocos, glint, rachaduras) continuam com o vanilla, que já os adia. A janela fecha antes do `destroyProgress`. Se um desenho falhar, a opção se desliga até o fim da sessão.
 
-**Por que está desligada:**
-- O ganho foi medido (abaixo), mas as plaquinhas de nome saíam mais escuras. Com a correção de 13/12 as plaquinhas saem iguais ao vanilla, e a cena com 120 plaquinhas ficou 61% acima do vanilla (14/12); ligar por padrão ainda espera decisão.
-- Mods que desenham por conta própria (Tesselator imediato) no meio do laço de entidades sem chamar `endBatch` antes podem mudar de ordem. É o mesmo risco do Iris e do ImmediatelyFast, que a desligam por padrão ou a declaram como incompatibilidade.
+**Ligada por padrão desde 14/12/2026.** Até a correção de 13/12 ela ficava desligada porque as plaquinhas de nome saíam mais escuras. Agora as plaquinhas saem iguais ao vanilla, e a cena com 160 entidades e 120 plaquinhas fez 50,5 FPS contra 31,4 do vanilla (+61%, medição abaixo).
+- O risco que continua: mods que desenham por conta própria (Tesselator imediato) no meio do laço de entidades sem chamar `endBatch` antes podem mudar de ordem. É o mesmo risco do Iris e do ImmediatelyFast, que a desligam por padrão ou a declaram como incompatibilidade.
+- `iris.batched_entities=false` no `config/direct-optimizations.properties`, ou `-Ddirect.opt.iris.batched_entities=false`, desliga.
+- Uma instância que já rodou um jar de teste da 1.9.9 tem `iris.batched_entities=false` gravado nesse arquivo (o padrão de então), e lá ela continua desligada até a linha virar `true` ou sair do arquivo.
 
 Fica desligada quando Iris, Oculus ou ImmediatelyFast estão instalados.
 
@@ -305,7 +306,7 @@ Mesmo mundo, mesma rota e execuções alternadas (A, B, B, A), com `docs/bench/r
 | Técnica | Cena | A | B |
 | --- | --- | --- | --- |
 | Fog occlusion | Nether ou debaixo d'água, sem Raydiance | `-Ddirect.opt.sodium.fog_occlusion=false` | sem chave |
-| Entidades em lote | Muitas entidades (fazenda), GL e Só DX12 | sem chave | `-Ddirect.opt.iris.batched_entities=true -Ddirect.batchingDebug=true` |
+| Entidades em lote | Muitas entidades (fazenda), GL e Só DX12 | `-Ddirect.opt.iris.batched_entities=false` | sem chave (e `-Ddirect.batchingDebug=true` numa execução) |
 | `ExecuteIndirect` | Só DX12 + Lus, rota fixa | sem chave | `-Ddirect.dx12.executeIndirect=false` |
 | Ordem translúcida fixa | Rota de exploração sobre o mar, sem Raydiance | `-Ddirect.opt.sodium.translucent_sort=false` | sem chave (e `-Ddirect.translucentSortDebug=true` numa execução) |
 

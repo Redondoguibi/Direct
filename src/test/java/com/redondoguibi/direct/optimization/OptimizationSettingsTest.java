@@ -19,10 +19,10 @@ class OptimizationSettingsTest {
     @Test
     void everythingIsOnByDefaultAndUnknownMixinsNeverApply() {
         var settings = OptimizationSettings.resolve(new Properties(), id -> false);
-        for (var feature : OptimizationSettings.Feature.values()) assertEquals(feature.defaultEnabled, settings.enabled(feature), feature.key);
-        // Only the experimental batching starts off.
-        assertFalse(OptimizationSettings.Feature.BATCHED_ENTITIES.defaultEnabled);
-        assertTrue(settings.decision(OptimizationSettings.Feature.BATCHED_ENTITIES).reason().contains("experimental"));
+        for (var feature : OptimizationSettings.Feature.values()) {
+            assertTrue(feature.defaultEnabled, feature.key);
+            assertTrue(settings.enabled(feature), feature.key);
+        }
         assertTrue(settings.allowsMixin("SelectorMixin"));
         assertFalse(settings.allowsMixin("SomethingElseMixin"));
     }
@@ -98,6 +98,11 @@ class OptimizationSettingsTest {
         assertTrue(forced.decision(OptimizationSettings.Feature.FOG_OCCLUSION).reason().contains("-Ddirect.opt.sodium.fog_occlusion"));
         assertTrue(forced.enabled(OptimizationSettings.Feature.BATCHED_ENTITIES));
         assertTrue(forced.allowsMixin("BufferSourceBatchingMixin"));
+        // Without the switch the file's value holds (a 1.9.9 test build wrote the old default, false).
+        var fromFile = OptimizationSettings.resolve(file, id -> false);
+        assertFalse(fromFile.enabled(OptimizationSettings.Feature.BATCHED_ENTITIES));
+        assertTrue(fromFile.decision(OptimizationSettings.Feature.BATCHED_ENTITIES).reason().contains("disabled in"));
+        assertFalse(fromFile.allowsMixin("BufferSourceBatchingMixin"));
         // A switch never overrides an installed provider or conflicting mod.
         var withIris = OptimizationSettings.resolve(file, "iris"::equals, key -> "true");
         assertFalse(withIris.enabled(OptimizationSettings.Feature.BATCHED_ENTITIES));

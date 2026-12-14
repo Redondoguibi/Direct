@@ -28,8 +28,8 @@ import net.minecraft.client.renderer.RenderStateShard;
 import net.minecraft.client.renderer.RenderType;
 
 /**
- * Iris's batched entity rendering, reimplemented for the level's main buffer source (experimental, feature
- * {@code iris.batched_entities}, off by default).
+ * Iris's batched entity rendering, reimplemented for the level's main buffer source (feature
+ * {@code iris.batched_entities}, on by default).
  *
  * <p>Vanilla gives every render type that has no fixed buffer (entity textures, text, shadows) one shared buffer:
  * asking for another type draws the previous one. In a scene with many mobs or block entities, models of different
