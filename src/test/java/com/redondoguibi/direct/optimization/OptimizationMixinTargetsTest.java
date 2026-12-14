@@ -477,48 +477,52 @@ class OptimizationMixinTargetsTest {
         String vertexBuffer = "com/mojang/blaze3d/vertex/VertexBuffer", renderSystem = "com/mojang/blaze3d/systems/RenderSystem";
         String shader = "net/minecraft/client/renderer/ShaderInstance", mesh = "Lcom/mojang/blaze3d/vertex/MeshData;";
         String matrices = "Lorg/joml/Matrix4f;Lorg/joml/Matrix4f;L" + shader + ";";
-        assertEquals(java.util.List.of("net/minecraft/client/renderer/RenderType.setupRenderState()V",
-                "com/mojang/blaze3d/vertex/BufferUploader.drawWithShader(" + mesh + ")V",
-                "net/minecraft/client/renderer/RenderType.clearRenderState()V"),
-                calls(method(load("net/minecraft/client/renderer/RenderType"), "draw", "(" + mesh + ")V")));
         ClassNode uploader = load("com/mojang/blaze3d/vertex/BufferUploader");
-        assertEquals(java.util.List.of("com/mojang/blaze3d/vertex/BufferUploader.upload(" + mesh + ")L" + vertexBuffer + ";",
-                renderSystem + ".getModelViewMatrix()Lorg/joml/Matrix4f;", renderSystem + ".getProjectionMatrix()Lorg/joml/Matrix4f;",
-                renderSystem + ".getShader()L" + shader + ";", vertexBuffer + ".drawWithShader(" + matrices + ")V"),
-                calls(method(uploader, "drawWithShader", "(" + mesh + ")V")));
         ClassNode buffer = load(vertexBuffer);
-        assertTrue(calls(method(buffer, "drawWithShader", "(" + matrices + ")V")).contains(vertexBuffer + "._drawWithShader(" + matrices + ")V"));
         MethodNode inner = method(buffer, "_drawWithShader", "(" + matrices + ")V");
-        assertEquals(java.util.List.of("net/minecraft/client/Minecraft.getInstance()Lnet/minecraft/client/Minecraft;",
-                "net/minecraft/client/Minecraft.getWindow()Lcom/mojang/blaze3d/platform/Window;",
-                shader + ".setDefaultUniforms(Lcom/mojang/blaze3d/vertex/VertexFormat$Mode;Lorg/joml/Matrix4f;Lorg/joml/Matrix4f;"
-                        + "Lcom/mojang/blaze3d/platform/Window;)V",
-                shader + ".apply()V", vertexBuffer + ".draw()V", shader + ".clear()V"), calls(inner));
-        assertEquals(1, fieldReads(inner, Opcodes.GETFIELD, vertexBuffer, "mode"));
-        // draw(): glDrawElements(mode.asGLMode, indexCount, index type of the sequential buffer) from offset 0.
         MethodNode draw = method(buffer, "draw", "()V");
-        assertEquals(java.util.List.of(vertexBuffer + ".getIndexType()Lcom/mojang/blaze3d/vertex/VertexFormat$IndexType;",
-                renderSystem + ".drawElements(III)V"), calls(draw));
-        assertEquals(1, fieldReads(draw, Opcodes.GETFIELD, "com/mojang/blaze3d/vertex/VertexFormat$Mode", "asGLMode"));
-        assertEquals(1, fieldReads(draw, Opcodes.GETFIELD, "com/mojang/blaze3d/vertex/VertexFormat$IndexType", "asGLType"));
-        assertEquals(1, fieldReads(draw, Opcodes.GETFIELD, vertexBuffer, "indexCount"));
-        assertTrue(calls(method(buffer, "getIndexType", "()Lcom/mojang/blaze3d/vertex/VertexFormat$IndexType;"))
-                .contains(renderSystem + "$AutoStorageIndexBuffer.type()Lcom/mojang/blaze3d/vertex/VertexFormat$IndexType;"));
-        assertEquals(java.util.List.of("com/mojang/blaze3d/platform/GlStateManager._drawElements(IIIJ)V"),
-                calls(method(load(renderSystem), "drawElements", "(III)V")));
-        // Binding a VertexBuffer makes BufferUploader bind its own again; a sequential upload binds the shared index
-        // buffer into the bound vertex array.
-        for (MethodNode bind : java.util.List.of(method(buffer, "bind", "()V"), method(buffer, "unbind", "()V"))) {
-            assertEquals(1, invocations(bind, Opcodes.INVOKESTATIC, "com/mojang/blaze3d/vertex/BufferUploader", "invalidate", "()V"));
-            assertEquals(1, invocations(bind, Opcodes.INVOKESTATIC, "com/mojang/blaze3d/platform/GlStateManager", "_glBindVertexArray", "(I)V"));
-        }
         java.util.List<String> indices = calls(method(buffer, "uploadIndexBuffer",
                 "(Lcom/mojang/blaze3d/vertex/MeshData$DrawState;Ljava/nio/ByteBuffer;)L" + renderSystem + "$AutoStorageIndexBuffer;"));
-        assertTrue(indices.contains(renderSystem + ".getSequentialBuffer(Lcom/mojang/blaze3d/vertex/VertexFormat$Mode;)L" + renderSystem
-                + "$AutoStorageIndexBuffer;"), indices.toString());
-        assertTrue(indices.contains(renderSystem + "$AutoStorageIndexBuffer.bind(I)V"), indices.toString());
-        // The animated-texture hook BatchedUploads calls in place of this upload.
-        method(uploader, "upload", "(" + mesh + ")L" + vertexBuffer + ";");
+        assertAll(
+                () -> assertEquals(java.util.List.of("net/minecraft/client/renderer/RenderType.setupRenderState()V",
+                        "com/mojang/blaze3d/vertex/BufferUploader.drawWithShader(" + mesh + ")V",
+                        "net/minecraft/client/renderer/RenderType.clearRenderState()V"),
+                        calls(method(load("net/minecraft/client/renderer/RenderType"), "draw", "(" + mesh + ")V")), "RenderType.draw"),
+                () -> assertEquals(java.util.List.of("com/mojang/blaze3d/vertex/BufferUploader.upload(" + mesh + ")L" + vertexBuffer + ";",
+                        renderSystem + ".getModelViewMatrix()Lorg/joml/Matrix4f;", renderSystem + ".getProjectionMatrix()Lorg/joml/Matrix4f;",
+                        renderSystem + ".getShader()L" + shader + ";", vertexBuffer + ".drawWithShader(" + matrices + ")V"),
+                        calls(method(uploader, "drawWithShader", "(" + mesh + ")V")), "BufferUploader.drawWithShader"),
+                () -> assertTrue(calls(method(buffer, "drawWithShader", "(" + matrices + ")V"))
+                        .contains(vertexBuffer + "._drawWithShader(" + matrices + ")V"),
+                        () -> "VertexBuffer.drawWithShader " + calls(method(buffer, "drawWithShader", "(" + matrices + ")V"))),
+                () -> assertEquals(java.util.List.of("net/minecraft/client/Minecraft.getInstance()Lnet/minecraft/client/Minecraft;",
+                        "net/minecraft/client/Minecraft.getWindow()Lcom/mojang/blaze3d/platform/Window;",
+                        shader + ".setDefaultUniforms(Lcom/mojang/blaze3d/vertex/VertexFormat$Mode;Lorg/joml/Matrix4f;Lorg/joml/Matrix4f;"
+                                + "Lcom/mojang/blaze3d/platform/Window;)V",
+                        shader + ".apply()V", vertexBuffer + ".draw()V", shader + ".clear()V"), calls(inner), "VertexBuffer._drawWithShader"),
+                () -> assertEquals(1, fieldReads(inner, Opcodes.GETFIELD, vertexBuffer, "mode"), "_drawWithShader reads mode"),
+                // draw(): glDrawElements(mode.asGLMode, indexCount, index type of the sequential buffer) from offset 0.
+                () -> assertEquals(java.util.List.of(vertexBuffer + ".getIndexType()Lcom/mojang/blaze3d/vertex/VertexFormat$IndexType;",
+                        renderSystem + ".drawElements(III)V"), calls(draw), "VertexBuffer.draw"),
+                () -> assertEquals(1, fieldReads(draw, Opcodes.GETFIELD, "com/mojang/blaze3d/vertex/VertexFormat$Mode", "asGLMode"), "asGLMode"),
+                () -> assertEquals(1, fieldReads(draw, Opcodes.GETFIELD, "com/mojang/blaze3d/vertex/VertexFormat$IndexType", "asGLType"), "asGLType"),
+                () -> assertEquals(1, fieldReads(draw, Opcodes.GETFIELD, vertexBuffer, "indexCount"), "indexCount"),
+                () -> assertTrue(calls(method(buffer, "getIndexType", "()Lcom/mojang/blaze3d/vertex/VertexFormat$IndexType;"))
+                        .contains(renderSystem + "$AutoStorageIndexBuffer.type()Lcom/mojang/blaze3d/vertex/VertexFormat$IndexType;"),
+                        () -> "getIndexType " + calls(method(buffer, "getIndexType", "()Lcom/mojang/blaze3d/vertex/VertexFormat$IndexType;"))),
+                () -> assertEquals(java.util.List.of("com/mojang/blaze3d/platform/GlStateManager._drawElements(IIIJ)V"),
+                        calls(method(load(renderSystem), "drawElements", "(III)V")), "RenderSystem.drawElements"),
+                // Binding a VertexBuffer makes BufferUploader bind its own again; a sequential upload binds the shared
+                // index buffer into the bound vertex array.
+                () -> assertEquals(java.util.List.of("com/mojang/blaze3d/vertex/BufferUploader.invalidate()V",
+                        "com/mojang/blaze3d/platform/GlStateManager._glBindVertexArray(I)V"), calls(method(buffer, "bind", "()V")), "bind"),
+                () -> assertEquals(java.util.List.of("com/mojang/blaze3d/vertex/BufferUploader.invalidate()V",
+                        "com/mojang/blaze3d/platform/GlStateManager._glBindVertexArray(I)V"), calls(method(buffer, "unbind", "()V")), "unbind"),
+                () -> assertTrue(indices.contains(renderSystem + ".getSequentialBuffer(Lcom/mojang/blaze3d/vertex/VertexFormat$Mode;)L"
+                        + renderSystem + "$AutoStorageIndexBuffer;") && indices.contains(renderSystem + "$AutoStorageIndexBuffer.bind(I)V"),
+                        () -> "uploadIndexBuffer " + indices),
+                // The animated-texture hook BatchedUploads calls in place of this upload.
+                () -> method(uploader, "upload", "(" + mesh + ")L" + vertexBuffer + ";"));
     }
 
     /** The calls a method makes, in order, as owner.name+descriptor; render-thread assertions left out. */
