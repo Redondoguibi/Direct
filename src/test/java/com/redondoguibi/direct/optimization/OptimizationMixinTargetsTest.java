@@ -488,10 +488,14 @@ class OptimizationMixinTargetsTest {
                         "com/mojang/blaze3d/vertex/BufferUploader.drawWithShader(" + mesh + ")V",
                         "net/minecraft/client/renderer/RenderType.clearRenderState()V"),
                         calls(method(load("net/minecraft/client/renderer/RenderType"), "draw", "(" + mesh + ")V")), "RenderType.draw"),
+                // On the render thread drawWithShader runs _drawWithShader right away (elsewhere it records a call).
+                () -> assertTrue(calls(method(uploader, "drawWithShader", "(" + mesh + ")V"))
+                        .contains("com/mojang/blaze3d/vertex/BufferUploader._drawWithShader(" + mesh + ")V"),
+                        () -> "BufferUploader.drawWithShader " + calls(method(uploader, "drawWithShader", "(" + mesh + ")V"))),
                 () -> assertEquals(java.util.List.of("com/mojang/blaze3d/vertex/BufferUploader.upload(" + mesh + ")L" + vertexBuffer + ";",
                         renderSystem + ".getModelViewMatrix()Lorg/joml/Matrix4f;", renderSystem + ".getProjectionMatrix()Lorg/joml/Matrix4f;",
                         renderSystem + ".getShader()L" + shader + ";", vertexBuffer + ".drawWithShader(" + matrices + ")V"),
-                        calls(method(uploader, "drawWithShader", "(" + mesh + ")V")), "BufferUploader.drawWithShader"),
+                        calls(method(uploader, "_drawWithShader", "(" + mesh + ")V")), "BufferUploader._drawWithShader"),
                 () -> assertTrue(calls(method(buffer, "drawWithShader", "(" + matrices + ")V"))
                         .contains(vertexBuffer + "._drawWithShader(" + matrices + ")V"),
                         () -> "VertexBuffer.drawWithShader " + calls(method(buffer, "drawWithShader", "(" + matrices + ")V"))),

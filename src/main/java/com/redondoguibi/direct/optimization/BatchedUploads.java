@@ -185,8 +185,8 @@ final class BatchedUploads {
     }
 
     /**
-     * Vanilla's RenderType.draw, BufferUploader.drawWithShader, VertexBuffer._drawWithShader and draw, with the vertices
-     * at {@code base} of the group's buffer instead of uploaded on their own.
+     * Vanilla's RenderType.draw, BufferUploader._drawWithShader, VertexBuffer._drawWithShader and draw (render thread),
+     * with the vertices at {@code base} of the group's buffer instead of uploaded on their own.
      */
     private static void draw(RenderType type, Group group, int base, MeshData mesh) {
         int vertices = mesh.drawState().vertexCount();
